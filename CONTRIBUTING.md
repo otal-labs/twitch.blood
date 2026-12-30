@@ -1,6 +1,6 @@
 # Contributing
 
-You need Blood 0.0.23 and Clang 16 or newer as `clang` on your `PATH`, and Node 24 to run the generator.
+You need Blood 0.0.28 and Clang 16 or newer as `clang` on your `PATH`, and Node 24 to run the generator.
 
 ```sh
 blood pkg fetch

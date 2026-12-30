@@ -19,6 +19,6 @@ pub fn run<C: Commands>(handler: (Update<C>) -> Result<(), Error> from { handler
 /// It listens on `port` of this machine's own address and takes `POST /eventsub`. Put a proxy or tunnel with HTTPS in front, and
 /// give its address to `Transport.Webhook`, as in "https://example.com/eventsub".
 pub fn serve<C: Commands>(port: u16, handler: (Update<C>) -> Result<(), Error> from { handler })
-    needs { Helix, Accounts, Settings, Bot, bot.Queue, eventsub.Inbox, http.App, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.tasks.Tasks } fails { Error } {
+    needs { Helix, Accounts, Settings, Bot, bot.Queue, eventsub.Inbox, http.App, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.tasks.Tasks, tls.Tls } fails { Error } {
     provide { bot.Source.Http(port) } { bot.conduct<C>(handler)? }
 }

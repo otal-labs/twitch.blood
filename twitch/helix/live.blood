@@ -1,6 +1,6 @@
 namespace twitch.helix
 
-priv const USER_AGENT: str = "twitch.blood/0.1.0 (https://github.com/otal-labs/twitch.blood)"
+priv const USER_AGENT: str = "twitch.blood/0.2.0 (https://github.com/otal-labs/twitch.blood)"
 priv const API: str = "https://api.twitch.tv/helix"
 priv const ID: str = "https://id.twitch.tv/oauth2"
 

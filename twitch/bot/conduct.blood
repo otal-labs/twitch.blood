@@ -15,7 +15,7 @@ pub layer Source.WebSocket: Source needs { twitch.Settings, twitch.ws.Host, twit
     fn listen(signals: std.sys.SignalWatcher) fails { twitch.Error } { listen_to_sockets(signals) }
 }
 
-pub layer Source.Http(port: u16): Source needs { twitch.Settings, twitch.eventsub.Inbox, http.App, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } {
+pub layer Source.Http(port: u16): Source needs { twitch.Settings, twitch.eventsub.Inbox, http.App, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, tls.Tls } {
     fn threads() -> u64 { 0 }
     fn listen(signals: std.sys.SignalWatcher) fails { twitch.Error } { listen_to_http(port, signals)? }
 }
@@ -36,7 +36,7 @@ pub fn conduct<C: twitch.Commands>(handler: (twitch.Update<C>) -> Result<(), twi
     let outcome: Result<(), twitch.Error> = scope {
         let running = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         for i in 0..threads + 2 {
-            // One `fork` for all, because Blood 0.0.23 can't build a second one beside a `fork` that uses `handler`.
+            // One `fork` for all, because Blood can't build a second one beside a `fork` that uses `handler`.
             running.push_linear(fork {
                 if i == 0 { keep_subscribed(plan) } else if i == 1 { keep_house() } else {
                     while Queue.next() is .Some(incoming) { handle_incoming<C>(move incoming, handler) }

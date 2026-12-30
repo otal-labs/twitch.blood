@@ -19,7 +19,7 @@ What it does for you:
 
 ## Before you use it
 
-Blood is pre-alpha and changes without backward compatibility. This library needs exactly version 0.0.23, as
+Blood is pre-alpha and changes without backward compatibility. This library needs exactly version 0.0.28, as
 [discord.blood](https://github.com/otal-labs/discord.blood) does, so one bot can use both.
 
 Blood's TLS and cryptography have not been audited. Don't use it where a leaked token would do real harm.
@@ -29,7 +29,7 @@ tool, and the connection to EventSub and the sign-in errors with Twitch itself. 
 
 ## Your first bot
 
-You need [Blood 0.0.23](https://github.com/anomalyco/blood/releases) and Clang 16 or newer as `clang` on your `PATH`.
+You need [Blood 0.0.28](https://github.com/anomalyco/blood/releases) and Clang 16 or newer as `clang` on your `PATH`.
 
 Make a folder with two files. `package.blood`:
 
@@ -37,20 +37,20 @@ Make a folder with two files. `package.blood`:
 Package {
     name: "hello",
     entry: "hello.main",
-    toolchain: "0.0.23",
+    toolchain: "0.0.28",
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio],
     deps: [
         Dep {
             name: "twitch",
-            source: .Git { url: "https://github.com/otal-labs/twitch.blood", tag: "v0.1.0", path: "twitch" },
+            source: .Git { url: "https://github.com/otal-labs/twitch.blood", tag: "v0.2.0", path: "twitch" },
             caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio],
         },
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
     ],
     grants: [
-        Grant { via: ["http", "schedule"], caps: [.Clock] },
-        Grant { via: ["http", "tls"], caps: [.Fs] },
-        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] },
+        Grant { source: .Blood, via: ["http", "schedule"], caps: [.Clock] },
+        Grant { source: .Blood, via: ["http", "tls"], caps: [.Fs] },
+        Grant { source: .Blood, via: ["http", "tls.io"], caps: [.Fs, .Net] },
     ],
 }
 ```

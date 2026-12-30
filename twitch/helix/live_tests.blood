@@ -89,7 +89,7 @@ test "requests survive an expired token, errors on the way and a full bucket" {
         let url = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
         let config = twitch.Config { client_id: "acme", client_secret: twitch.Secret.new("made-up"), token_file: token_file.clone(), api_url: .Some(url.clone()), id_url: .Some(url) }
         let client = http.ClientReactorConfig { allow_http: true, allow_private_ips: true }
-        provide { http.Client.Reactor(client), twitch.Settings.Of(config.clone()), twitch.Helix.Live } {
+        provide { tls.Unaudited, http.Client.Reactor(client), twitch.Settings.Of(config.clone()), twitch.Helix.Live } {
             scope {
                 let server = fork { serve_fake(listener) }
                 defer { FakeLog.stop(); server.join_ok() }
@@ -130,7 +130,7 @@ test "requests survive an expired token, errors on the way and a full bucket" {
             }
         }
         // A run with a mistake in its settings mustn't cost anybody their tokens.
-        provide { http.Client.Reactor(client), twitch.Settings.Of(twitch.Config { client_secret: twitch.Secret.new("wrong"), ..config.clone() }), twitch.Helix.Live } {
+        provide { tls.Unaudited, http.Client.Reactor(client), twitch.Settings.Of(twitch.Config { client_secret: twitch.Secret.new("wrong"), ..config.clone() }), twitch.Helix.Live } {
             FakeLog.start()
             scope {
                 let server = fork { serve_fake(listener) }
@@ -141,7 +141,7 @@ test "requests survive an expired token, errors on the way and a full bucket" {
             }
         }
         // The next run finds the tokens, in a file that only its owner can read.
-        provide { http.Client.Reactor(client), twitch.Settings.Of(config), twitch.Helix.Live } { assert twitch.Accounts.bot() == .Some(alice()) }
+        provide { tls.Unaudited, http.Client.Reactor(client), twitch.Settings.Of(config), twitch.Helix.Live } { assert twitch.Accounts.bot() == .Some(alice()) }
         assert std.sys.Fs.stat(token_file)?.mode & 0o077 == 0
     }
 }
