@@ -112,4 +112,4 @@ pub layer Settings.Of(move config: Config): Settings {
 }
 
 /// Everything `twitch.run` needs. Provide it together with `http.Client.Host` and `Settings.Of(...)`.
-pub bundle Live = { LogToStderr, Helix.Live, Bot.Live }
+pub bundle Live = { tls.Unaudited, LogToStderr, Helix.Live, Bot.Live }

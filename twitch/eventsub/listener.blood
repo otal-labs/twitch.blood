@@ -127,7 +127,7 @@ priv fn stay(shard: u64, move first: twitch.ws.Socket, options: twitch.ws.Dial, 
     drop_socket(move next)
 }
 
-priv fn drop_socket(move socket: Option<twitch.ws.Socket>) needs { std.sys.Net, std.sys.Poll } {
+priv fn drop_socket(move socket: Option<twitch.ws.Socket>) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
     match move socket {
         .Some(old) => old.abort(),
         .None => (),

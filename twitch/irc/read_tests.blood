@@ -1,7 +1,7 @@
 namespace twitch.irc
 
 /// Drops the first connection after a message, and answers what it heard over the second.
-priv fn serve(listener: std.os.Fd) -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn serve(listener: std.os.Fd) -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     try {
         let heard: Vec<str> = []
         for i in 0..2u64 {
@@ -16,13 +16,13 @@ priv fn serve(listener: std.os.Fd) -> Vec<str> needs { std.sys.Net, std.sys.Poll
     } catch {
         std.sys.IoError { path, kind } => ["the server: $path $kind"],
         std.Malformed { .. } | std.io.TooLong { .. } => ["the server: a bad request"],
-        tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } => ["the server: TLS"],
+        tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } | tls.Error.Disabled => ["the server: TLS"],
     }
 }
 
 @timeout(ms: 30000)
 test "chat is read, a ping answered, and a lost connection opened again" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, http.LiteralLookup, std.Log.Null, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, tls.Unaudited, http.LiteralLookup, std.Log.Null, std.tasks.Tasks = std.tasks.PoolTasks } {
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
         defer std.sys.Net.close_quiet(move listener)
         let port = std.sys.Net.local_port(listener)?

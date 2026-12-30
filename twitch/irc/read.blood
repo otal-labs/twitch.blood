@@ -45,7 +45,9 @@ pub fn read_chat(channels: Vec<str>, options: Options = Options {}, on_message: 
     let failures: u64 = 0
     while !std.tasks.scope_cancelled() {
         let began = std.sys.Clock.now()
-        if !read_once(names, options, on_message) { return }
+        // The socket asks for TLS, which there is none of here.
+        let goes_on = provide { tls.Disabled } { read_once(names, options, on_message) }
+        if !goes_on { return }
         failures = if std.sys.Clock.now() - began > 60_000_000_000 { 0 } else { failures + 1 }
         let until = std.sys.Clock.now() + (500_000_000u64 << std.num.min(failures, 7))
         while !std.tasks.scope_cancelled() && std.sys.Clock.now() < until { std.sys.Clock.sleep(std.time.millis(50)) }
@@ -53,7 +55,7 @@ pub fn read_chat(channels: Vec<str>, options: Options = Options {}, on_message: 
 }
 
 /// Reads over one connection until it ends. False once `on_message` has enough.
-priv fn read_once(names: Vec<str>, options: Options, on_message: (Message) -> bool from { on_message }) -> bool needs { Host, std.Log } {
+priv fn read_once(names: Vec<str>, options: Options, on_message: (Message) -> bool from { on_message }) -> bool needs { Host, tls.Tls, std.Log } {
     let socket = dial(options) catch {
         std.sys.IoError { kind, .. } => {
             std.Log.warn("the chat server can't be reached: $kind")
@@ -87,12 +89,12 @@ priv fn dial(options: Options) -> http.Socket needs { Host } fails { std.sys.IoE
     fail last
 }
 
-priv fn send_line(mut socket: http.Socket, line: str) needs { Host } fails { std.sys.IoError, tls.Error } {
+priv fn send_line(mut socket: http.Socket, line: str) needs { Host, tls.Tls } fails { std.sys.IoError, tls.Error } {
     socket.write_all(std.bytes.of_str("$line\r\n"), std.sys.Clock.now() + SEND_NS)?
 }
 
 priv fn converse(mut socket: http.Socket, names: Vec<str>, on_message: (Message) -> bool from { on_message }) -> bool
-    needs { Host, std.Log } fails { std.sys.IoError, tls.Error, std.io.TooLong } {
+    needs { Host, tls.Tls, std.Log } fails { std.sys.IoError, tls.Error, std.io.TooLong } {
     // Twitch lets every name of this form read. It has done so for years, but no page of its says it.
     send_line(mut socket, "CAP REQ :twitch.tv/tags twitch.tv/commands\r\nPASS nobody\r\nNICK justinfan12345")?
     let joined: u64 = 0

@@ -7,7 +7,7 @@ Choices behind the first version, why, and how to change each.
 | Endpoints, events and scopes are generated from Twitch's documentation | Twitch has no OpenAPI file, but a markdown copy of every page. It's the only way to prove that nothing is missing | `tools/gen` |
 | `spec.json` has names, types and values, but none of Twitch's text | The text is Twitch's. The comments link to it instead | `tools/gen/fetch.mjs` |
 | The generator is JavaScript | It reads web pages and writes text, and Node is on every CI machine | `tools/gen` |
-| Blood 0.0.23, not the newest | discord.blood needs the same, and one bot should be able to use both | `workspace.blood`, together with discord.blood |
+| The newest Blood, and the same one as discord.blood | Blood is young and every version fixes much, and one bot should be able to use both libraries | `workspace.blood`, together with discord.blood |
 | The WebSocket code is a copy of discord.blood's | Two packages can't share it without a third one that both need | Move both into a package |
 | The bot signs in with a link instead of a token | A token has to be copied, expires, and needs the right scopes. The bot knows its scopes itself | `Config.access_token` |
 | Tokens are in a file next to the bot | A refresh token of a public application works only once, so the newest has to be kept | `Config.token_file` |
