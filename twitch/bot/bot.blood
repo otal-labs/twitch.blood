@@ -1,0 +1,60 @@
+namespace twitch
+
+/// What a bot's handlers share: cooldowns, and the limits for writing in chat.
+pub shareable service Bot {
+    /// Takes the next turn of `key`, or says how many milliseconds are left until there is one.
+    fn take_turn(key: str, every_ms: u64) -> Option<u64>
+    /// Takes the place of one chat message, or says how many milliseconds are left until there is one.
+    fn write_turn(channel_id: str) -> u64
+    /// Sleeps. False if the bot stops meanwhile.
+    fn nap(ms: u64) -> bool
+}
+
+/// What a handler needs to write in chat: `needs { twitch.Chat }`.
+pub bundle Chat = { Helix, Accounts, Bot }
+
+/// Keeps it all in this process's memory.
+pub layer Bot.Live: Bot, twitch.bot.Queue, eventsub.Inbox needs { std.sys.Clock, std.Log, Settings } {
+    let updates: std.sync.Channel<twitch.bot.Incoming> = twitch.bot.open_updates()
+    defer twitch.bot.drop_updates(move updates)
+    let welcomes: std.sync.Channel<twitch.bot.Welcome> = twitch.bot.open_welcomes()
+    defer twitch.bot.drop_welcomes(move welcomes)
+    let is_over: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    /// When the bot was told to stop, or 0.
+    let stopped_at: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    let failure: std.sync.Mutex<Option<Error>> = twitch.bot.no_failure()
+    defer twitch.bot.drop_failure(move failure)
+    let cooldowns: std.sync.Mutex<twitch.bot.Cooldowns> = twitch.bot.new_cooldowns()
+    defer twitch.bot.drop_cooldowns(move cooldowns)
+    let pace: std.sync.Mutex<twitch.bot.Pace> = twitch.bot.new_pace()
+    defer twitch.bot.drop_pace(move pace)
+
+    fn take_turn(key: str, every_ms: u64) -> Option<u64> {
+        let now = std.sys.Clock.now() / 1_000_000
+        cooldowns.with { mut c => c.take_turn(key, every_ms, now) }
+    }
+    fn write_turn(channel_id: str) -> u64 {
+        let now = std.sys.Clock.now() / 1_000_000
+        pace.with { mut p => p.take(channel_id, now) }
+    }
+    fn nap(ms: u64) -> bool { twitch.bot.nap_until(is_over, ms) }
+
+    fn add(move update: twitch.bot.Incoming) -> bool { twitch.bot.add_update(updates, move update) }
+    fn next() -> Option<twitch.bot.Incoming> { twitch.bot.next_update(updates, stopped_at) }
+    fn next_welcome() -> Option<twitch.bot.Welcome> { if is_over.load(.Acquire) { .None } else { twitch.bot.next_of(welcomes) } }
+    fn stop() {
+        stopped_at.store(std.num.max(std.sys.Clock.now(), 1), .Release)
+        is_over.store(true, .Release)
+        updates.close()
+        welcomes.close()
+    }
+    fn give_up(error: Error) {
+        failure.with { mut f => if f.is_none() { f = .Some(error.clone()) } }
+        is_over.store(true, .Release)
+    }
+    fn reason() -> Option<Error> { failure.with { mut f => f.clone() } }
+
+    fn welcome(shard: u64, session_id: str) { let _ = welcomes.try_send(twitch.bot.Welcome { shard, session_id: session_id.clone() }) }
+    fn push(news: eventsub.News) -> bool { twitch.bot.add_update(updates, .News(news.clone())) }
+    fn is_stopping() -> bool { is_over.load(.Acquire) }
+}

@@ -1,0 +1,16 @@
+/// Says something every half hour while the channel is live.
+namespace examples.timers
+
+fn on_update(update: twitch.Update<twitch.NoCommands>) needs { twitch.Chat } fails { twitch.Error } {
+    let .Timer(_) = update else { return }
+    let channel_id = twitch.bot_id()?
+    if twitch.helix.get_streams(user_id: [channel_id.clone()])?.data.is_empty() { return }
+    twitch.say(channel_id, "Remember to drink something.")?
+}
+
+pub fn main() needs { std.sys.Env } fails { twitch.Error } {
+    let config = twitch.Config { timers: [twitch.Timer { name: "drink", minutes: 30 }], ..twitch.Config.from_env() }
+    provide { http.Client.Host, twitch.Settings.Of(move config), twitch.Live } {
+        twitch.run<twitch.NoCommands>() { update => try on_update(update) }?
+    }
+}

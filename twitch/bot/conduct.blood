@@ -1,0 +1,237 @@
+/// The parts of a running bot.
+namespace twitch.bot
+
+/// Where events come from while the bot runs. It isn't a function that `conduct` gets, because `std.sys.Signals` can't go into
+/// one.
+pub service Source {
+    /// How many threads it takes itself.
+    fn threads() -> u64
+    /// Brings events until the bot stops.
+    fn listen(signals: std.sys.SignalWatcher) fails { twitch.Error }
+}
+
+pub layer Source.WebSocket: Source needs { twitch.Settings, twitch.ws.Host, twitch.eventsub.Inbox, std.Log, std.sys.Signals, std.tasks.Tasks } {
+    fn threads() -> u64 { shards_here().len() }
+    fn listen(signals: std.sys.SignalWatcher) fails { twitch.Error } { listen_to_sockets(signals) }
+}
+
+pub layer Source.Http(port: u16): Source needs { twitch.Settings, twitch.eventsub.Inbox, http.App, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } {
+    fn threads() -> u64 { 0 }
+    fn listen(signals: std.sys.SignalWatcher) fails { twitch.Error } { listen_to_http(port, signals)? }
+}
+
+priv const EVENTSUB_URL: str = "wss://eventsub.wss.twitch.tv/ws?keepalive_timeout_seconds=30"
+/// How long the bot waits for a signal before it looks at anything else.
+priv const SIGNAL_WAIT_NS: u64 = 250_000_000
+priv const HOUR_NS: u64 = 3_600_000_000_000
+priv const MINUTE_NS: u64 = 60_000_000_000
+
+/// Runs a bot: prepares it, handles what `Source` brings, and stops when that ends.
+pub fn conduct<C: twitch.Commands>(handler: (twitch.Update<C>) -> Result<(), twitch.Error> from { handler })
+    needs { twitch.Helix, twitch.Accounts, twitch.Settings, twitch.Bot, Queue, Source, std.Log, std.sys.Clock, std.sys.Signals, std.tasks.Tasks } fails { twitch.Error } {
+    let threads = handler_threads() catch { error => fail logged(error) }
+    let plan = prepare() catch { error => fail logged(error) }
+    // It has to come before any thread starts, because a thread takes over which signals are blocked.
+    let signals = std.sys.Signals.open([.Int, .Term]) catch { std.sys.IoError { kind, .. } => fail twitch.Error.CannotRun { detail: "it can't watch the system's signals: $kind" } }
+    let outcome: Result<(), twitch.Error> = scope {
+        let running = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for i in 0..threads + 2 {
+            // One `fork` for all, because Blood 0.0.23 can't build a second one beside a `fork` that uses `handler`.
+            running.push_linear(fork {
+                if i == 0 { keep_subscribed(plan) } else if i == 1 { keep_house() } else {
+                    while Queue.next() is .Some(incoming) { handle_incoming<C>(move incoming, handler) }
+                }
+            })
+        }
+        let outcome: Result<(), twitch.Error> = try Source.listen(signals)
+        Queue.stop()
+        // What a handler still sends may go, but not wait for a rate limit.
+        twitch.Helix.hurry(true)
+        // From here on a second Ctrl-C ends the process, should a handler never finish.
+        signals.close() ?? ()
+        running.drain_with { move task => task.join_ok() }
+        twitch.Helix.hurry(false)
+        outcome
+    }
+    if outcome is .Err(error) { fail logged(error.clone()) }
+    if Queue.reason() is .Some(error) { fail logged(error) }
+}
+
+priv fn handle_incoming<C: twitch.Commands>(move incoming: Incoming, handler: (twitch.Update<C>) -> Result<(), twitch.Error> from { handler })
+    needs { twitch.Chat, twitch.Settings, std.Log } {
+    match move incoming {
+        .News(.Event { event, .. }) => twitch.handle<C>(move event, handler),
+        .News(.Revoked(ended)) => {
+            std.Log.warn("Twitch ended the subscription to ${ended.type} ${ended.condition.text}: ${ended.status.as_str()}")
+            note("a revoked subscription", handler(twitch.Update<C>.Revoked(ended)))
+        },
+        .Timer(name) => note("the timer $name", handler(twitch.Update<C>.Timer(name))),
+    }
+}
+
+/// What the network needs besides the handlers: the subscriber, the housekeeper and this thread.
+priv const OTHER_THREADS: u64 = 3
+
+priv fn handler_threads() -> u64 needs { twitch.Settings, Source, std.tasks.Tasks } fails { twitch.Error } {
+    let handlers = std.num.max(twitch.Settings.read().handlers, 1)
+    let limit = std.tasks.Tasks.carrier_limit()
+    let others = Source.threads().saturating_add(OTHER_THREADS)
+    if others.saturating_add(handlers) >= limit { fail .CannotRun { detail: "$handlers handlers and $others threads for the network are more than the $limit this system allows" } }
+    handlers
+}
+
+// --- Subscriptions ---
+
+priv const LONGEST_RETRY_MS: u64 = 15_000
+/// How many chats an account may join in ten seconds.
+priv const JOINS: u64 = 20
+
+/// Subscribes to the bot's topics whenever a connection opens. All of a conduit's connections share theirs.
+priv fn keep_subscribed(plan: Plan) needs { twitch.Helix, twitch.Settings, twitch.Bot, Queue, std.Log, std.sys.Clock } {
+    let has_topics = false
+    while Queue.next_welcome() is .Some(welcome) {
+        let result: Result<(), twitch.Error> = try {
+            match twitch.Settings.read().transport {
+                .WebSocket => subscribe_all(plan.topics, .Session { id: welcome.session_id.clone() })?,
+                .Webhook { callback, secret } => subscribe_all(plan.topics, .Webhook { callback: callback.clone(), secret: secret.clone() })?,
+                .Conduit { .. } => {
+                    join_conduit(plan.conduit_id, welcome)?
+                    if !has_topics { subscribe_all(plan.topics, .Conduit { id: plan.conduit_id.clone() })? }
+                    has_topics = true
+                },
+            }
+        }
+        if result is .Err(error) { if !(error is .Cancelled) { Queue.give_up(error) } }
+    }
+}
+
+priv fn join_conduit(id: str, welcome: Welcome) needs { twitch.Helix, twitch.Bot, std.Log } fails { twitch.Error } {
+    let transport = twitch.helix.UpdateConduitShardsShardTransport { method: .Websocket, session_id: .Some(welcome.session_id.clone()) }
+    let shards: Vec<twitch.helix.UpdateConduitShardsShard> = [twitch.helix.UpdateConduitShardsShard { id: "${welcome.shard}", transport }]
+    let answer = persistently({ => try twitch.helix.update_conduit_shards(conduit_id: id.clone(), shards: shards.clone()) })?
+    // The connection then closes unused, and the next one tries again.
+    for error in answer.errors { std.Log.error("shard ${error.id} couldn't join the conduit: ${error.message}") }
+}
+
+/// Fails only if not one topic worked.
+priv fn subscribe_all(topics: Vec<twitch.Topic>, target: twitch.eventsub.Target) needs { twitch.Helix, twitch.Bot, std.Log, std.sys.Clock } fails { twitch.Error } {
+    let worked: u64 = 0
+    let last: Option<twitch.Error> = .None
+    let joins: u64 = 0
+    let began = std.sys.Clock.now()
+    for topic in topics {
+        if target is .Session { .. } && topic.kind().type().starts_with("channel.chat.") {
+            if joins == JOINS {
+                joins = 0
+                let passed_ms = (std.sys.Clock.now() - began) / 1_000_000
+                if passed_ms < 11_000 { if !twitch.Bot.nap(11_000 - passed_ms) { fail .Cancelled } }
+                began = std.sys.Clock.now()
+            }
+            joins += 1
+        }
+        match persistently({ => try twitch.eventsub.subscribe(topic, target) }) {
+            .Ok(_) => worked += 1,
+            // It's from an earlier run, and still there.
+            .Err(.Api(error)) if error.status == 409 => worked += 1,
+            .Err(.Cancelled) => fail .Cancelled,
+            .Err(error) => {
+                let scopes = std.text.join([scope.as_str().to_owned() for scope in topic.kind().scopes()], ", ")
+                let hint = if scopes.is_empty() { "" } else { ". It needs $scopes" }
+                std.Log.error("no ${topic.kind().type()} for ${topic.condition().text}: ${words(error)}$hint")
+                // The connection is gone, and the next one gets all of the topics again.
+                if target is .Session { .. } && is_dead_session(error) { return }
+                last = .Some(error.clone())
+            },
+        }
+    }
+    if last is .Some(error) && worked == 0 { fail error.clone() }
+}
+
+priv fn is_dead_session(error: twitch.Error) -> bool { if error is .Api(e) { e.status == 400 && e.message.contains("session") } else { false } }
+
+/// Tries again after an error that passes, until the bot stops. To ask twice does no harm where Twitch says that it's there
+/// already, and once the connection is gone, it says that.
+priv fn persistently<T>(ask: () -> Result<T, twitch.Error> from { ask }) -> Result<T, twitch.Error> needs { twitch.Bot } {
+    let wait_ms: u64 = 500
+    loop {
+        let result = ask()
+        let passes = match result { .Err(.Transport { .. }) | .Err(.RateLimited { .. }) => true, .Err(.Api(error)) => error.status >= 500, _ => false }
+        if !passes { return result }
+        if !twitch.Bot.nap(wait_ms) { return .Err(.Cancelled) }
+        wait_ms = std.num.min(wait_ms * 2, LONGEST_RETRY_MS)
+    }
+}
+
+// --- Timers and tokens ---
+
+/// Runs the timers, and checks the tokens once an hour.
+priv fn keep_house() needs { twitch.Accounts, twitch.Settings, twitch.Bot, Queue, std.Log, std.sys.Clock } {
+    let timers = twitch.Settings.read().timers
+    let began = std.sys.Clock.now()
+    let due = [began + minutes_ns(timer.minutes) for timer in timers]
+    let check_at = began + HOUR_NS
+    while twitch.Bot.nap(250) {
+        let now = std.sys.Clock.now()
+        for i in 0..timers.len() {
+            if now < due[i] { continue }
+            due[i] = now + minutes_ns(timers[i].minutes)
+            let _ = Queue.add(.Timer(timers[i].name.clone()))
+        }
+        if now < check_at { continue }
+        check_at = now + HOUR_NS
+        match (try twitch.Accounts.check()) {
+            .Ok(gone) => {
+                for user in gone { std.Log.warn("${user.login} has taken back their permission, or their token has expired") }
+                if twitch.Accounts.bot().is_none() { Queue.give_up(.Unauthorized { whose: "the bot" }) }
+            },
+            // Twitch may just not answer.
+            .Err(error) => std.Log.warn("the tokens couldn't be checked: ${words(error)}"),
+        }
+    }
+}
+
+priv fn minutes_ns(minutes: u64) -> u64 { std.num.clamp(minutes, 1, 1_000_000) * MINUTE_NS }
+
+// --- Listening ---
+
+/// The connections this process has to keep.
+priv fn shards_here() -> Vec<u64> needs { twitch.Settings } {
+    match twitch.Settings.read().transport {
+        .Conduit { shards, first, end, .. } => [i for i in first..std.num.max(end ?? shards, first)],
+        _ => [0],
+    }
+}
+
+priv fn listen_to_sockets(signals: std.sys.SignalWatcher)
+    needs { twitch.Settings, twitch.ws.Host, twitch.eventsub.Inbox, std.Log, std.sys.Signals, std.tasks.Tasks } {
+    let own_url = twitch.Settings.read().eventsub_url
+    let url = own_url ?? EVENTSUB_URL
+    let allow_insecure = own_url.is_some()
+    scope {
+        let token = std.tasks.scope_token()
+        let listening = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for shard in shards_here() { listening.push_linear(fork { twitch.eventsub.listen(shard, url, allow_insecure) }) }
+        while !twitch.eventsub.Inbox.is_stopping() && !std.tasks.scope_cancelled() {
+            match (try std.sys.Signals.wait(signals, .Some(SIGNAL_WAIT_NS))) {
+                .Ok(.None) => (),
+                .Ok(.Some(_)) | .Err(_) => break,
+            }
+        }
+        token.cancel()
+        listening.drain_with { move task => { let _ = task.join() } }
+    }
+}
+
+priv fn listen_to_http(port: u16, signals: std.sys.SignalWatcher)
+    needs { twitch.eventsub.Inbox, http.App, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } fails { twitch.Error } {
+    try {
+        let listener = http.listen_on(http.LOOPBACK, port)?
+        defer std.sys.Net.close_quiet(move listener)
+        // Twitch checks the address as soon as somebody subscribes.
+        twitch.eventsub.Inbox.welcome(0, "")
+        http.serve_on_signals(listener, signals, http.ServeOptions { tick_ms: .Some(250) }, { _now => if twitch.eventsub.Inbox.is_stopping() { .Stop } else { .Continue } })?
+    } catch {
+        std.sys.IoError { kind, .. } => fail twitch.Error.CannotRun { detail: "port $port: $kind" },
+        _ => fail twitch.Error.CannotRun { detail: "two routes of the app are the same" },
+    }
+}

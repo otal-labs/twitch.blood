@@ -1,0 +1,65 @@
+/// What the code written by `@derive(twitch.Commands)` calls. It isn't meant for a bot.
+namespace twitch.bot
+
+/// A command as somebody wrote it.
+pub struct Call { pub name: str, priv words: Vec<Word> = [], priv text: str = "" }
+
+priv struct Word { text: str, start: u64 }
+
+/// Splits what stands behind a command's name into words. Quotes keep some together.
+pub fn Call.new(name: str, text: str) -> Call {
+    let call = Call { name: name.clone(), text: text.clone() }
+    let bytes: [u8] = text
+    let at: u64 = 0
+    loop {
+        while at < bytes.len() && bytes[at] == ' ' { at += 1 }
+        if at >= bytes.len() { break }
+        let start = at
+        if bytes[at] == '"' {
+            let end = std.bytes.find_byte(bytes, at + 1, bytes.len(), '"')
+            // A quote that nobody closes is just a letter.
+            if end < bytes.len() {
+                call.words.push(Word { text: text[at + 1..end].clone(), start })
+                at = end + 1
+                continue
+            }
+        }
+        let end = std.bytes.find_byte(bytes, at, bytes.len(), ' ')
+        call.words.push(Word { text: text[at..end].clone(), start })
+        at = end
+    }
+    call
+}
+
+/// The argument at `place`, or everything from there on.
+priv fn Call.argument(call: Call, place: u64, takes_rest: bool) -> Option<str> {
+    if place >= call.words.len() { return .None }
+    let word: view Word = call.words[place]
+    // One quoted text at the end loses its quotes, as anywhere else.
+    if !takes_rest || place + 1 == call.words.len() { return .Some(word.text.clone()) }
+    .Some(call.text[word.start..].clone().trim())
+}
+
+pub fn definitions(json: str) -> Vec<twitch.CommandDefinition> { std.json.decode(json) ?? [] }
+
+pub fn key_of(call: Call) -> str { call.name.clone() }
+
+pub fn unknown_command(call: Call) -> twitch.CommandError { .UnknownCommand { name: call.name.clone() } }
+
+pub fn optional<T: twitch.Argument>(call: Call, place: u64, takes_rest: bool, name: str) -> Option<T> fails { twitch.CommandError } {
+    let .Some(text) = call.argument(place, takes_rest) else { return .None }
+    let read = T.from_text(text)
+    if read.is_none() { fail twitch.CommandError.WrongArgument { name: name.clone(), expected: T.expected() } }
+    read
+}
+
+pub fn required<T: twitch.Argument>(call: Call, place: u64, takes_rest: bool, name: str) -> T fails { twitch.CommandError } {
+    match optional<T>(call, place, takes_rest, name)? {
+        .Some(value) => value,
+        .None => fail twitch.CommandError.MissingArgument { name: name.clone() },
+    }
+}
+
+pub fn with_default<T: twitch.Argument>(call: Call, place: u64, takes_rest: bool, name: str, move fallback: T) -> T fails { twitch.CommandError } {
+    optional<T>(call, place, takes_rest, name)?.unwrap_or(move fallback)
+}

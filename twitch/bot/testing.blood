@@ -1,0 +1,53 @@
+/// For the tests of a bot, without a token or a network. Make an event, pass it to `twitch.handle`, and look at what the bot
+/// wrote. Provide `twitch.testing.Offline` around it.
+///
+/// ```blood
+/// test "ping answers" {
+///     provide { twitch.testing.Offline } {
+///         twitch.handle<Command>(twitch.testing.message("!ping")) { update => try on_update(update) }
+///         assert twitch.testing.replies() == ["Pong!"]
+///     }
+/// }
+/// ```
+namespace twitch.testing
+
+/// `Helix.Stub` answers every request, unless `twitch.HelixStub.reply` says otherwise.
+pub bundle Offline = { twitch.Helix.Stub, twitch.Accounts.Stub, twitch.Bot.Live, twitch.LogToStderr, Defaults, std.sys.Clock.Test, std.sys.Stdio.Capture }
+
+/// The settings of `Offline`. For others, provide `twitch.Settings.Of(...)` in an inner block.
+pub layer Defaults: twitch.Settings { fn read() -> twitch.Config { twitch.Config { client_id: "acme" } } }
+
+/// Who writes these messages, and where.
+pub const USER_ID: str = "7"
+pub const CHANNEL_ID: str = "1"
+/// The bot itself.
+pub const BOT_ID: str = "999"
+
+/// Somebody writes `text` in the channel `acme`.
+pub fn message(text: str, role: twitch.Role = .Everyone) -> twitch.Event { .ChannelChatMessage(chat(text, role)) }
+
+/// The same, to change before it goes into an event.
+pub fn chat(text: str, role: twitch.Role = .Everyone) -> twitch.events.ChannelChatMessage {
+    let badge = match role { .Everyone => "", .Subscriber => "subscriber", .Vip => "vip", .Moderator => "moderator", .Broadcaster => "broadcaster" }
+    twitch.events.ChannelChatMessage {
+        broadcaster_user_id: CHANNEL_ID, broadcaster_user_login: "acme", broadcaster_user_name: "Acme",
+        chatter_user_id: USER_ID, chatter_user_login: "alice", chatter_user_name: "Alice",
+        message_id: "m1",
+        message: twitch.events.ChatText { text: text.clone(), ..std.Default.default() },
+        badges: if badge.is_empty() { [] } else { [twitch.events.Badge { set_id: badge, id: "1" }] },
+        ..std.Default.default()
+    }
+}
+
+/// What the bot has written so far.
+pub fn replies() -> Vec<str> needs { twitch.HelixStub } {
+    [text_of(request) for request in twitch.HelixStub.requests() if request.route == "POST /chat/messages"]
+}
+
+@derive(std.Json)
+priv struct Sent { message: str = "" }
+
+priv fn text_of(request: twitch.helix.Request) -> str {
+    let sent: Sent = request.json() ?? Sent {}
+    sent.message
+}

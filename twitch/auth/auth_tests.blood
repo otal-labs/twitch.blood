@@ -1,0 +1,37 @@
+namespace twitch.auth
+
+test "the address for a sign-in has everything escaped" {
+    let url = authorize_url("acme", "https://example.com/back?a=b", [.UserReadChat, .ChannelBot], state: "x&y", code_challenge: code_challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"))
+    assert url == "https://id.twitch.tv/oauth2/authorize?response_type=code&client_id=acme&redirect_uri=https%3A%2F%2Fexample.com%2Fback%3Fa%3Db&scope=user%3Aread%3Achat%20channel%3Abot&state=x%26y&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&code_challenge_method=S256"
+}
+
+test "a public application sends no secret, and a refresh token is escaped on its way" {
+    provide { twitch.Helix.Stub, twitch.Settings.Of(twitch.Config { client_id: "acme" }) } {
+        twitch.HelixStub.reply("POST /token", 200, r#"{"access_token":"new"}"#)
+        let tokens = refresh(twitch.Secret.new("old"))?
+        // Twitch may leave out a refresh token that stays the same.
+        assert tokens.access_token.expose() == "new" && tokens.refresh_token.expose() == "old"
+        let sent = twitch.HelixStub.requests()[0].clone()
+        assert sent.body == .Fields([("client_id", "acme"), ("grant_type", "refresh_token"), ("refresh_token", "old")]) && sent.host == .Id
+    }
+}
+
+test "a `manage` scope covers reading" {
+    let token = twitch.UserToken { scopes: [.ChannelManagePolls], access_token: twitch.Secret.new(""), refresh_token: twitch.Secret.new("") }
+    assert token.missing([.ChannelReadPolls, .ChannelManagePolls, .ChannelReadGoals]) == [.ChannelReadGoals]
+}
+
+test "an extension's token is made and read with the same secret, and nothing else gets through" {
+    let key = ExtensionKey { secret: twitch.Secret.new("bWFkZS11cCBzZWNyZXQ="), owner_id: "5" }
+    let token = sign_extension_token(key, "1", 1000)?
+    let claims = read_extension_token(key, token, 1000)?
+    assert claims.user_id == "5" && claims.channel_id == "1" && claims.role == "external" && claims.exp == 1180
+    let other = ExtensionKey { secret: twitch.Secret.new("b3RoZXI="), owner_id: "5" }
+    let parts = token.split(".")
+    let forged = "${std.enc.base64_str(r#"{"alg":"none"}"#, .UrlNoPad)}.${parts[1]}."
+    for (with, text, now) in [(key.clone(), token.clone(), 1180i64), (other, token.clone(), 1000), (key.clone(), forged, 1000), (key.clone(), "a.b", 1000), (key.clone(), "${parts[0]}.${parts[1]}x.${parts[2]}", 1000)] {
+        assert (try read_extension_token(with, text, now)) is .Err(.Refused { .. })
+    }
+    // Anybody could sign with an empty key.
+    assert (try sign_extension_token(ExtensionKey { secret: twitch.Secret.new(""), owner_id: "5" }, "1", 0)).is_err()
+}

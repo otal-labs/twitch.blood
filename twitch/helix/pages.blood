@@ -1,0 +1,21 @@
+namespace twitch.helix
+
+/// Asks for one page after another until there are `max` items or no more pages.
+///
+/// ```blood
+/// let live = twitch.helix.collect(500) { after => try twitch.helix.get_streams(game_id: ["509658"], first: .Some(100), after: after.clone()) }?
+/// ```
+pub fn collect<T>(max: u64, fetch: (Option<str>) -> Result<twitch.Page<T>, twitch.Error> from { fetch }) -> Vec<T> fails { twitch.Error } {
+    let out: Vec<T> = []
+    let after: Option<str> = .None
+    while out.len() < max {
+        let page = fetch(after)?
+        after = page.next()
+        let twitch.Page { data, .. } = move page
+        out.append_move(move data)
+        // A page can be empty although there are more.
+        if after.is_none() { break }
+    }
+    out.truncate(max)
+    out
+}

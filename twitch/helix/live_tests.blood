@@ -1,0 +1,157 @@
+namespace twitch.helix
+
+/// A small Twitch on this machine, whose tokens can expire.
+priv struct Fake { good: str = "new-0", refreshes: u64 = 0, apps: u64 = 0, seen: Vec<str> = [], stopped: bool = false }
+
+priv shareable service FakeLog {
+    fn read() -> Fake
+    fn start()
+    fn expire()
+    fn stop()
+}
+
+priv layer FakeTwitch: http.App, FakeLog {
+    let state: std.sync.Mutex<Fake> = std.sync.Mutex.new(Fake {})
+    defer drop_fake(move state)
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Post, "/token", 1)?
+        b.add(.Get, "/validate", 2)?
+        b.add(.Get, "/users", 3)?
+        b.add(.Get, "/channels/followers", 4)?
+        b.add(.Get, "/streams", 5)?
+        b.add(.Post, "/raids", 6)?
+        b.add(.Get, "/eventsub/conduits", 7)?
+        b.add(.Post, "/chat/messages", 8)?
+    }
+    fn handle(mut req: http.Request) -> http.Response { state.with { mut fake => fake.answer(req) } }
+    fn read() -> Fake { state.with { mut fake => fake.clone() } }
+    fn start() { state.with { mut fake => fake.stopped = false } }
+    fn expire() { state.with { mut fake => fake.good = "nothing" } }
+    fn stop() { state.with { mut fake => fake.stopped = true } }
+}
+
+priv fn drop_fake(move state: std.sync.Mutex<Fake>) { let _ = state.into_inner() }
+
+priv fn Fake.answer(mut fake: Fake, req: http.Request) -> http.Response {
+    let token = (req.header("Authorization") ?? "").replace("Bearer ", "")
+    let path = std.text.from_utf8_lossy(req.path())
+    let body = std.text.from_utf8_lossy(req.body_bytes())
+    let before = fake.seen.count({ one => one == path })
+    fake.seen.push(path)
+    if req.route_id == 1 {
+        if !body.contains("client_secret=made-up") { return http.Response.text(400, r#"{"status":400,"message":"missing client secret"}"#) }
+        if body.contains("client_credentials") {
+            fake.apps += 1
+            return http.Response.text(200, r#"{"access_token":"app","expires_in":5000,"token_type":"bearer"}"#)
+        }
+        if !body.contains("refresh_token=refresh-${fake.refreshes}&") && !body.ends_with("refresh_token=refresh-${fake.refreshes}") { return http.Response.text(400, r#"{"status":400,"message":"Invalid refresh token"}"#) }
+        fake.refreshes += 1
+        fake.good = "new-${fake.refreshes}"
+        return http.Response.text(200, "{\"access_token\":\"${fake.good}\",\"refresh_token\":\"refresh-${fake.refreshes}\",\"expires_in\":100}")
+    }
+    if req.route_id == 7 { return if token == "app" { http.Response.text(200, r#"{"data":[]}"#) } else { http.Response.text(401, "{}") } }
+    if req.route_id == 2 && token == "app" { return http.Response.text(200, r#"{"client_id":"acme","expires_in":100}"#) }
+    if token != fake.good { return http.Response.text(401, r#"{"error":"Unauthorized","status":401,"message":"Invalid OAuth token"}"#) }
+    match req.route_id {
+        2 => http.Response.text(200, r#"{"client_id":"acme","login":"alice","user_id":"7","scopes":["user:read:chat"],"expires_in":100}"#),
+        3 => if before < 2 { http.Response.text(503, "<html>") } else { http.Response.text(200, r#"{"data":[{"id":"7","login":"alice"}]}"#) },
+        4 => http.Response.text(401, r#"{"error":"Unauthorized","status":401,"message":"Missing scope: moderator:read:followers"}"#),
+        5 => if before == 0 { http.Response.text(429, "{}").with_header("Ratelimit-Limit", "800").with_header("Ratelimit-Remaining", "0").with_header("Ratelimit-Reset", "1") }
+            else { http.Response.text(200, r#"{"data":[],"pagination":{}}"#) },
+        6 => http.Response.text(429, r#"{"error":"Too Many Requests","status":429,"message":"already raiding"}"#).with_header("Ratelimit-Limit", "800").with_header("Ratelimit-Remaining", "799"),
+        _ => http.Response.text(502, "<html>"),
+    }
+}
+
+priv fn serve_fake(listener: std.os.Fd) needs { http.App, FakeLog, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let options = http.ServeOptions { tick_ms: .Some(5), drain_ms: 50 }
+    try {
+        http.serve_on(listener, options, { _ => if FakeLog.read().stopped { .Stop } else { .Continue } })?
+    } catch {
+        // Without a server the test would only time out.
+        _ => assert false,
+    }
+}
+
+priv fn alice() -> twitch.UserToken {
+    twitch.UserToken { user_id: "7", login: "alice", access_token: twitch.Secret.new("new-0"), refresh_token: twitch.Secret.new("refresh-0"), scopes: [.UserReadChat] }
+}
+
+@timeout(ms: 60000)
+test "requests survive an expired token, errors on the way and a full bucket" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, FakeTwitch } {
+        let dir = std.r#test.TempDir.with_prefix("twitch")?
+        defer { let _ = try dir.close() }
+        let token_file = dir.join("tokens.json")?
+        let listener = http.listen(0)?
+        defer std.sys.Net.close_quiet(move listener)
+        let url = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+        let config = twitch.Config { client_id: "acme", client_secret: twitch.Secret.new("made-up"), token_file: token_file.clone(), api_url: .Some(url.clone()), id_url: .Some(url) }
+        let client = http.ClientReactorConfig { allow_http: true, allow_private_ips: true }
+        provide { http.Client.Reactor(client), twitch.Settings.Of(config.clone()), twitch.Helix.Live } {
+            scope {
+                let server = fork { serve_fake(listener) }
+                defer { FakeLog.stop(); server.join_ok() }
+                // Nobody has signed in, so it's the application that asks, and Twitch doesn't take that here.
+                assert (try get_users()).is_err()
+                twitch.Accounts.add(alice(), true)?
+
+                // Two answers of 503 come first.
+                assert get_users()?[0].login == "alice"
+
+                // Many at once notice that the token has expired, and only one gets a new one.
+                FakeLog.expire()
+                let found = std.tasks.par_map([i for i in 0..16u64], { _ => (try get_users()).is_ok() })
+                assert found.all({ ok => ok }) && FakeLog.read().refreshes == 1
+
+                // A new token wouldn't help here.
+                let .Err(.Api(refused)) = (try get_channel_followers("1")) else { fail std.NotFound {} }
+                assert refused.message == "Missing scope: moderator:read:followers" && FakeLog.read().refreshes == 1
+
+                assert get_streams()?.data.is_empty()
+                // The bucket has room, so this 429 is about something else.
+                let .Err(.Api(raid)) = (try start_raid("1", "2")) else { fail std.NotFound {} }
+                assert raid.status == 429 && raid.message == "already raiding"
+                // It may have been sent, so a second try could write it twice.
+                assert (try send_chat_message(broadcaster_id: "1", sender_id: "7", message: "hi")).is_err()
+                assert FakeLog.read().seen.count({ path => path == "/chat/messages" }) == 1
+
+                assert get_conduits()?.is_empty() && FakeLog.read().apps == 1
+                assert twitch.auth.validate(twitch.Secret.new("new-1"))?.user_id == "7"
+                assert twitch.Accounts.check()?.is_empty()
+
+                // Alice has taken her permission back.
+                FakeLog.expire()
+                twitch.Accounts.add(twitch.UserToken { refresh_token: twitch.Secret.new("old"), ..alice() }, true)?
+                assert (try get_users()) is .Err(.Unauthorized { .. })
+                assert twitch.Accounts.check()?.len() == 1 && twitch.Accounts.bot().is_none()
+                twitch.Accounts.add(alice(), true)?
+            }
+        }
+        // A run with a mistake in its settings mustn't cost anybody their tokens.
+        provide { http.Client.Reactor(client), twitch.Settings.Of(twitch.Config { client_secret: twitch.Secret.new("wrong"), ..config.clone() }), twitch.Helix.Live } {
+            FakeLog.start()
+            scope {
+                let server = fork { serve_fake(listener) }
+                defer { FakeLog.stop(); server.join_ok() }
+                FakeLog.expire()
+                assert (try twitch.Accounts.check()) is .Err(.CannotRun { .. })
+                assert twitch.Accounts.bot().is_some()
+            }
+        }
+        // The next run finds the tokens, in a file that only its owner can read.
+        provide { http.Client.Reactor(client), twitch.Settings.Of(config), twitch.Helix.Live } { assert twitch.Accounts.bot() == .Some(alice()) }
+        assert std.sys.Fs.stat(token_file)?.mode & 0o077 == 0
+    }
+}
+
+test "a file that isn't one with tokens is left as it is" {
+    provide { std.sys.MemFs, twitch.Settings.Of(twitch.Config { client_id: "acme", token_file: "t.json" }) } {
+        std.sys.write_text("t.json", "{oops")?
+        assert (try open_and_drop()) is .Err(.CannotRun { .. })
+        assert std.sys.Fs.read_text("t.json")? == "{oops"
+    }
+}
+
+priv fn open_and_drop() needs { twitch.Settings, std.sys.Fs } fails { twitch.Error } { drop_keys(open_keys()?) }

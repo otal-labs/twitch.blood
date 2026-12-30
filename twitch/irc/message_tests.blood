@@ -1,0 +1,26 @@
+namespace twitch.irc
+
+test "a chat message with tags" {
+    let .Some(m) = parse(r#"@badge-info=;badges=broadcaster/1;color=#0000FF;display-name=Alice;system-msg=5\sraiders\:\sgo\\;id=m1 :alice!alice@alice.tmi.twitch.tv PRIVMSG #acme :Hello :) there"#) else { fail std.NotFound {} }
+    assert m.command == "PRIVMSG" && m.user == "alice" && m.channel() == "acme" && m.text() == "Hello :) there"
+    assert m.tag("display-name") == "Alice" && m.tag("badge-info") == "" && m.tag("system-msg") == "5 raiders; go\\" && m.tag("missing") == ""
+}
+
+test "messages of the server" {
+    assert parse("PING :tmi.twitch.tv") == .Some(Message { tags: Map.new(), command: "PING", params: ["tmi.twitch.tv"] })
+    let .Some(names) = parse(":bar.tmi.twitch.tv 353 bar = #twitchdev :bar") else { fail std.NotFound {} }
+    assert names.user == "" && names.command == "353" && names.params == ["bar", "=", "#twitchdev", "bar"]
+    let .Some(action) = parse(":a!a@a PRIVMSG #b :\u{1}ACTION waves\u{1}") else { fail std.NotFound {} }
+    assert action.is_action() && action.text() == "waves"
+}
+
+test "a line of anything is read without a trap" (seed: u64) {
+    let random = std.rand.seeded(seed)
+    let pieces = ["@", ":", " ", ";", "=", "\\", "\\s", "é", "#", "PRIVMSG", "!", "a"]
+    for _ in 0..300 {
+        let line = ""
+        for _ in 0..random.below(12) { line.push(pieces[random.below(pieces.len())]) }
+        if parse(line) is .Some(m) { let _ = "${m.text()}${m.channel()}" }
+    }
+    assert parse("").is_none() && parse("@a=b").is_none() && parse(":only").is_none()
+}

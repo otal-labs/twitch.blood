@@ -1,0 +1,151 @@
+/// `@derive(twitch.Commands)` and `@derive(twitch.Choice)`: they run when a bot is compiled, so a mistake in a command is an
+/// error there, with the name of the field.
+namespace twitch.bot
+
+/// What `@twitch.Commands(...)` can say about a variant.
+pub struct CommandAttrs {
+    /// Instead of the variant's own name.
+    pub name: str = "",
+    /// Other names for it, with spaces between them.
+    pub aliases: str = "",
+    /// Who may use it. Others get no answer.
+    pub role: twitch.Role = .Everyone,
+    /// How many seconds it rests in a channel after each use.
+    pub cooldown: i64 = 0,
+}
+
+priv fn refuse(field: str, reason: str) -> std.meta.Refused { std.meta.Refused { field: field.clone(), reason: reason.clone() } }
+
+priv fn check_name(field: str, name: str) fails { std.meta.Refused } {
+    let bytes: [u8] = name
+    if bytes.len() == 0 { fail refuse(field, "a command needs a name") }
+    for c in bytes {
+        if c <= ' ' || c == '"' { fail refuse(field, "the name `$name` can't have spaces or quotes") }
+        if c >= 'A' && c <= 'Z' { fail refuse(field, "write the name `$name` in lowercase. Users can write it either way") }
+    }
+}
+
+priv fn role_of(field: str, attrs: Vec<std.meta.AttrArg>) -> twitch.Role fails { std.meta.Refused } {
+    match std.meta.attr_variant(attrs, "role")? ?? "Everyone" {
+        "Subscriber" => .Subscriber,
+        "Vip" => .Vip,
+        "Moderator" => .Moderator,
+        "Broadcaster" => .Broadcaster,
+        _ => .Everyone,
+    }
+}
+
+priv struct Names { definitions: std.meta.Def, required: std.meta.Def, optional: std.meta.Def, with_default: std.meta.Def, key: std.meta.Def, unknown: std.meta.Def }
+
+priv fn names_of(s: std.meta.Schema) -> Names fails { std.meta.Refused } {
+    Names {
+        definitions: std.meta.declared_use(s, "twitch.bot.definitions")?,
+        required: std.meta.declared_use(s, "twitch.bot.required")?,
+        optional: std.meta.declared_use(s, "twitch.bot.optional")?,
+        with_default: std.meta.declared_use(s, "twitch.bot.with_default")?,
+        key: std.meta.declared_use(s, "twitch.bot.key_of")?,
+        unknown: std.meta.declared_use(s, "twitch.bot.unknown_command")?,
+    }
+}
+
+/// How each field is read from the expression `call`. Adds the fields to the command's usage.
+priv fn read_fields(mut b: std.meta.Builder, s: std.meta.Schema, names: Names, v: std.meta.Variant, mut usage: str, call: std.meta.Expr)
+    -> Vec<std.meta.FieldInit> fails { std.meta.Refused } {
+    if v.positional && !v.fields.is_empty() { fail refuse(v.name, "give its fields names: users see them in the usage") }
+    let inits: Vec<std.meta.FieldInit> = []
+    let was_optional = false
+    for i in 0..v.fields.len() {
+        let f: view std.meta.Field = v.fields[i]
+        for attr in f.attrs { fail refuse(f.name, "`${attr.key}` belongs on the command, not on a field") }
+        let inner = std.meta.instance_item(s, f.ty, "std.Option")
+        let ty = inner ?? f.ty
+        let fallback: Option<std.meta.Literal> = match f.default {
+            .Required => .None,
+            .Literal { value } => .Some(value.clone()),
+            .Computed if inner.is_some() => .None,
+            .Computed => fail refuse(f.name, "its default has to be a plain number, text or bool. For anything else take an `Option`"),
+        }
+        let is_optional = inner.is_some() || fallback.is_some()
+        if was_optional && !is_optional { fail refuse(f.name, "it's required, so it has to stand before the optional ones") }
+        was_optional = is_optional
+        let name = f.name.clone()
+        usage.push(if is_optional { " [$name]" } else { " <$name>" })
+        let takes_rest = i + 1 == v.fields.len() && s.types[ty.id] is .Str
+        let value = if inner.is_some() { quote { $(names.optional)::<$ty>($call, $i, $takes_rest, $name)? } }
+            else if fallback is .Some(literal) {
+                let fallback = std.meta.push_expr(mut b, .Lit { lit: literal.clone() })
+                quote { $(names.with_default)::<$ty>($call, $i, $takes_rest, $name, $fallback)? }
+            } else { quote { $(names.required)::<$ty>($call, $i, $takes_rest, $name)? } }
+        inits.push(std.meta.FieldInit { name: name.clone(), value })
+    }
+    inits
+}
+
+@budget(max_steps: 40000000)
+pub fn derive_commands(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let names = names_of(s)?
+    let .Enum { linear: false, variants } = std.meta.def_info(s, s.target).shape else { fail refuse("", "only an enum can have the commands of a bot") }
+    if variants.is_empty() { fail refuse("", "it has no commands") }
+    let b = std.meta.builder(s)
+    let call = std.meta.param(mut b, 0)
+    let target = s.target
+    let known: Vec<twitch.CommandDefinition> = []
+    let taken: Vec<str> = []
+    let arms: Vec<std.meta.MatchArm> = []
+    for v in variants {
+        let variant = v.name
+        let name = std.meta.attr_str(v.attrs, "name", std.text.camel_case(variant, '_'))?
+        let aliases = [word.clone() for word in std.meta.attr_str(v.attrs, "aliases", "")?.split(" ") if word != ""]
+        let all = aliases.clone()
+        all.push(name.clone())
+        for one in all {
+            check_name(variant, one)?
+            if taken.contains(one) { fail refuse(variant, "two commands have the name `$one`") }
+            taken.push(one.clone())
+        }
+        let cooldown = std.meta.attr_int(v.attrs, "cooldown", 0)?
+        if cooldown < 0 { fail refuse(variant, "`cooldown` can't be below 0") }
+        let description = std.text.join([line.trim() for line in v.doc.lines() if line.trim() != ""], " ")
+        if description == "" { fail refuse(variant, "it needs a doc comment (`/// ...`), which says what it does") }
+        let usage = name.clone()
+        let inits = read_fields(mut b, s, names, v, mut usage, call)?
+        let made = if inits.is_empty() { std.meta.enum_unit(mut b, target, variant) }
+            else { std.meta.push_expr(mut b, .EnumInit { ty: target, variant: variant.clone(), type_args: [], fields: inits }) }
+        arms.push(std.meta.arm(mut b, std.meta.str_pat(mut b, name), made))
+        known.push(twitch.CommandDefinition { name, aliases, description, usage, role: role_of(variant, v.attrs)?, cooldown: cooldown.to_u64() })
+    }
+    let json = std.json.encode(known)
+    let read = quote { match $(names.key)($call) { ..$arms, _ => fail $(names.unknown)($call) } }
+    std.meta.emit(b, [
+        std.meta.ImplFn { name: "definitions", overflow: .Default, body: quote { $(names.definitions)($json) } },
+        std.meta.ImplFn { name: "read", overflow: .Default, body: read },
+    ])
+}
+
+@budget(max_steps: 4000000)
+pub fn derive_choice(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let .Enum { linear: false, variants } = std.meta.def_info(s, s.target).shape else { fail refuse("", "only an enum can be a choice") }
+    if variants.is_empty() { fail refuse("", "it has no variants to choose from") }
+    let b = std.meta.builder(s)
+    let target = s.target
+    let arms: Vec<std.meta.MatchArm> = []
+    let keys: Vec<str> = []
+    for v in variants {
+        if !v.fields.is_empty() { fail refuse(v.name, "a choice has no fields") }
+        let key = std.text.camel_case(v.name, '_')
+        let unit = std.meta.enum_unit(mut b, target, v.name)
+        arms.push(std.meta.arm(mut b, std.meta.str_pat(mut b, key), quote { std.Option.Some { value: $unit } }))
+        keys.push(key)
+    }
+    let expected = "one of ${std.text.join(keys, ", ")}"
+    let text = std.meta.param(mut b, 0)
+    let self_type = std.meta.named_ty(mut b, target)
+    let as_argument: Vec<std.meta.ImplFn> = [
+        std.meta.ImplFn { name: "from_text", overflow: .Default, body: quote { match $text { ..$arms, _ => std.Option.None } } },
+        std.meta.ImplFn { name: "expected", overflow: .Default, body: quote { $expected } },
+    ]
+    std.meta.items(b, [
+        .Impl { trait_def: s.trait_def, self_type, fns: [] },
+        .Impl { trait_def: std.meta.declared_use(s, "twitch.Argument")?, self_type, fns: as_argument },
+    ])
+}

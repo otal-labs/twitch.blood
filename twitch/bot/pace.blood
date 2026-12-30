@@ -1,0 +1,39 @@
+namespace twitch.bot
+
+/// Keeps the bot within Twitch's limits for chat, because Twitch ignores a bot for an hour that goes over them. It does no I/O:
+/// the caller passes in the time, in milliseconds on a clock that doesn't jump.
+pub struct Pace {
+    priv limit: u64,
+    /// The least time between two messages in one channel.
+    priv gap_ms: u64,
+    /// When each of the last messages went, as a ring.
+    priv sent: Vec<u64> = [],
+    priv oldest: u64 = 0,
+    priv last: Map<str, u64> = Map.new(),
+}
+
+/// A little over the 30 seconds that Twitch counts, because messages don't all take equally long to get there.
+priv const WINDOW_MS: u64 = 31_000
+priv const GAP_MS: u64 = 1_100
+
+pub fn Pace.new(limit: twitch.ChatLimit) -> Pace {
+    match limit {
+        .Regular => Pace { limit: 20, gap_ms: GAP_MS },
+        .Moderator => Pace { limit: 100, gap_ms: 0 },
+        .Verified => Pace { limit: 7500, gap_ms: GAP_MS },
+    }
+}
+
+/// Takes the place of one message, or says how many milliseconds there are until the next.
+pub fn Pace.take(mut p: Pace, channel_id: str, now: u64) -> u64 {
+    let free_at = if p.sent.len() < p.limit { 0 } else { p.sent[p.oldest] + WINDOW_MS }
+    let next_at = if p.last.lookup_str(channel_id) is .Some(at) { at + p.gap_ms } else { 0 }
+    let at = std.num.max(free_at, next_at)
+    if at > now { return at - now }
+    if p.sent.len() < p.limit { p.sent.push(now) } else {
+        p.sent[p.oldest] = now
+        p.oldest = (p.oldest + 1) % p.limit
+    }
+    p.last.insert(channel_id.clone(), now)
+    0
+}

@@ -1,0 +1,32 @@
+namespace twitch.bot
+
+test "a bot writes once a second in a channel, and twenty times in thirty seconds in all" {
+    let p = Pace.new(.Regular)
+    assert p.take("1", 0) == 0 && p.take("1", 0) == GAP_MS && p.take("2", 0) == 0
+    for i in 2..20u64 { assert p.take("$i", 10) == 0 || i == 2 }
+    let now: u64 = 5000
+    let count: u64 = 0
+    while p.take("$count", now) == 0 { count += 1 }
+    // The first two went at 0, so they're the first to make room.
+    assert p.sent.len() == 20 && p.take("new", now) == WINDOW_MS - now
+    assert p.take("new", WINDOW_MS) == 0
+}
+
+test "no window ever has more messages than it may" (seed: u64) {
+    let random = std.rand.seeded(seed)
+    let p = Pace.new(.Regular)
+    let went: Vec<u64> = []
+    let now: u64 = 0
+    for _ in 0..2000 {
+        now += random.below(900)
+        if p.take("${random.below(5)}", now) == 0 { went.push(now) }
+    }
+    assert went.len() > 40
+    for i in 20..went.len() { assert went[i] - went[i - 20] >= 30_000 }
+}
+
+test "a moderator's bot needs no gap" {
+    let p = Pace.new(.Moderator)
+    for _ in 0..100 { assert p.take("1", 0) == 0 }
+    assert p.take("1", 0) > 0
+}

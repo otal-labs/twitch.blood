@@ -1,0 +1,11 @@
+/// Prints the chat of the channels in TWITCH_CHANNELS. It needs no account.
+namespace examples.read_chat
+
+pub fn main() fails { twitch.Error } {
+    provide { http.Client.Host, twitch.LogToStderr } {
+        twitch.irc.read_chat(twitch.Config.from_env().channels) { m =>
+            if m.command == "PRIVMSG" { std.sys.Stdio.eprintln("#${m.channel()} ${m.tag("display-name")}: ${m.text()}") }
+            true
+        }?
+    }
+}

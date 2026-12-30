@@ -1,0 +1,107 @@
+/// What a bot does before it can listen.
+namespace twitch.bot
+
+/// Who the bot is and what it wants to hear.
+pub struct Plan { pub bot: twitch.UserToken, pub topics: Vec<twitch.Topic>, pub conduit_id: str = "" }
+
+/// A WebSocket session holds no more.
+priv const MAX_PER_SESSION: u64 = 300
+
+pub fn prepare() -> Plan needs { twitch.Helix, twitch.Accounts, twitch.Settings, std.Log, std.sys.Clock } fails { twitch.Error } {
+    let settings = twitch.Settings.read()
+    if settings.client_id.is_empty() { fail .CannotRun { detail: "there is no client ID. Put the application's into the environment variable TWITCH_CLIENT_ID" } }
+    if settings.transport != .WebSocket && settings.client_secret.is_empty() { fail .CannotRun { detail: "webhooks and conduits need the application's client secret, in TWITCH_CLIENT_SECRET" } }
+    let bot = signed_in_bot(settings)?
+    std.Log.info("signed in as ${bot.login}")
+    let topics = topics_for(settings, bot)?
+    if settings.transport == .WebSocket && topics.len() > MAX_PER_SESSION {
+        fail .CannotRun { detail: "${topics.len()} subscriptions are more than the $MAX_PER_SESSION of one WebSocket. Take the transport `.Conduit`" }
+    }
+    Plan { bot, topics, conduit_id: find_conduit(settings)? }
+}
+
+priv fn signed_in_bot(settings: twitch.Config) -> twitch.UserToken needs { twitch.Helix, twitch.Accounts, twitch.Settings, std.Log, std.sys.Clock } fails { twitch.Error } {
+    // Those of the last run first, because the ones in the environment may have been used up since.
+    for user in twitch.Accounts.check()? { std.Log.warn("${user.login} has to sign in again") }
+    if twitch.Accounts.bot().is_none() { take_configured(settings)? }
+    let wanted = settings.scopes()
+    if twitch.Accounts.bot() is .Some(bot) {
+        let missing = bot.missing(wanted)
+        if missing.is_empty() { return bot }
+        std.Log.warn("${bot.login} hasn't allowed ${std.text.join([scope.as_str().to_owned() for scope in missing], ", ")} yet")
+    }
+    twitch.sign_in(wanted, true) { code => std.Log.info("open ${code.verification_uri} as the bot's user, and allow what it asks for") }?
+}
+
+/// Takes the tokens of the settings, if there are any that work.
+priv fn take_configured(settings: twitch.Config) needs { twitch.Helix, twitch.Accounts, twitch.Settings, std.Log } fails { twitch.Error } {
+    let tokens = twitch.auth.Tokens { access_token: settings.access_token.clone(), refresh_token: settings.refresh_token.clone() }
+    let _ = try {
+        if tokens.access_token.is_empty() {
+            if tokens.refresh_token.is_empty() { return }
+            tokens = twitch.auth.refresh(tokens.refresh_token)?
+        }
+        twitch.auth.keep(tokens, true) catch {
+            twitch.Error.Api(error) if error.status == 401 && !tokens.refresh_token.is_empty() => twitch.auth.keep(twitch.auth.refresh(tokens.refresh_token)?, true)?,
+            _ => ?,
+        }
+    } catch {
+        twitch.Error.Api(error) => {
+            std.Log.warn("Twitch doesn't take the configured tokens: ${error.message}")
+            return
+        },
+        _ => ?,
+    }
+}
+
+/// Every channel's chat and events, and the topics of the settings.
+priv fn topics_for(settings: twitch.Config, bot: twitch.UserToken) -> Vec<twitch.Topic> needs { twitch.Helix, std.Log } fails { twitch.Error } {
+    let topics: Vec<twitch.Topic> = []
+    for channel_id in channel_ids(settings.channels, bot)? {
+        if settings.chat { topics.push(.ChannelChatMessage { broadcaster_user_id: channel_id.clone(), user_id: bot.user_id.clone() }) }
+        for kind in settings.events {
+            // It has its own switch.
+            if kind == .ChannelChatMessage { continue }
+            let .Some(topic) = kind.topic(channel_id, bot.user_id) else { fail .CannotRun { detail: "${kind.type()} isn't about a channel, so it belongs into `Config.topics`" } }
+            topics.push(topic)
+        }
+    }
+    for topic in settings.topics { topics.push(topic.clone()) }
+    if topics.is_empty() { fail .CannotRun { detail: "there is nothing to listen to: no chat, no events and no topics" } }
+    topics
+}
+
+priv fn channel_ids(channels: Vec<str>, bot: twitch.UserToken) -> Vec<str> needs { twitch.Helix, std.Log } fails { twitch.Error } {
+    let names: Vec<str> = []
+    for name in channels {
+        let plain = std.text.lower(name.replace("#", "").replace("@", "").trim())
+        if !plain.is_empty() && !names.contains(plain) { names.push(plain) }
+    }
+    if names.is_empty() { return [bot.user_id.clone()] }
+    let found: Vec<twitch.helix.User> = []
+    let at: u64 = 0
+    while at < names.len() {
+        let end = std.num.min(at + 100, names.len())
+        found.append_move(twitch.helix.get_users(login: names.slice(at, end))?)
+        at = end
+    }
+    for name in names { if !found.any({ user => user.login == name }) { std.Log.warn("there is no channel called $name") } }
+    if found.is_empty() { fail .CannotRun { detail: "none of its channels exist" } }
+    [user.id.clone() for user in found]
+}
+
+/// The conduit of the settings, with as many shards as they say. `""` for the other transports.
+priv fn find_conduit(settings: twitch.Config) -> str needs { twitch.Helix } fails { twitch.Error } {
+    let .Conduit { id, shards, first, end } = settings.transport else { return "" }
+    let last = end ?? shards
+    if shards == 0 || shards > 20_000 || first >= last || last > shards { fail .CannotRun { detail: "the conduit's `first` has to be below `end`, and `end` at most `shards`, of which there are 1 to 20000" } }
+    if id.is_empty() && (first > 0 || last < shards) { fail .CannotRun { detail: "several processes need the conduit's `id`, or each of them would make its own" } }
+    let known = [one.clone() for one in twitch.helix.get_conduits()? if id.is_empty() || one.id == id]
+    if known.is_empty() {
+        if !id.is_empty() { fail .CannotRun { detail: "the application has no conduit $id" } }
+        return twitch.helix.create_conduit(shard_count: shards.to_i64())?.id
+    }
+    // Twitch goes on sending to shards that nobody has.
+    if known[0].shard_count != shards.to_i64() { let _ = twitch.helix.update_conduit(id: known[0].id.clone(), shard_count: shards.to_i64())? }
+    known[0].id.clone()
+}

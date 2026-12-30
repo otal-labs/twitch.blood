@@ -1,0 +1,45 @@
+namespace twitch
+
+/// A user's permission to act for them, and who that is.
+@derive(std.Json, std.Eq, std.Show, std.Default)
+pub struct UserToken {
+    pub user_id: str = "",
+    /// The user's name in lowercase.
+    pub login: str = "",
+    @std.Json(default: true) pub access_token: Secret,
+    /// Gets a new access token once the old one has expired. Empty if there is none.
+    @std.Json(default: true) pub refresh_token: Secret,
+    @std.Json(default: true) pub scopes: Vec<Scope>,
+}
+
+/// Those of `wanted` that the user hasn't allowed. A `manage` scope covers its `read` scope.
+pub fn UserToken.missing(token: UserToken, wanted: Vec<Scope>) -> Vec<Scope> {
+    [scope.clone() for scope in wanted if !token.scopes.contains(scope)
+        && !token.scopes.contains(Scope.from_str(scope.as_str().to_owned().replace(":read:", ":manage:")))]
+}
+
+/// The users that the bot can act for. The same layer as `Helix.Live` keeps them.
+pub shareable service Accounts {
+    /// The bot itself, or `.None` if nobody has signed in for it.
+    fn bot() -> Option<UserToken>
+    fn all() -> Vec<UserToken>
+    /// Keeps a user's token from now on, and writes it to `Config.token_file`.
+    fn add(token: UserToken, is_bot: bool) fails { Error }
+    /// Asks Twitch whether the tokens are still good, which it demands of every bot once an hour, and forgets the users who
+    /// have taken back their permission. `twitch.run` does this. Returns who was forgotten.
+    fn check() -> Vec<UserToken> fails { Error }
+}
+
+/// For tests: one bot called `acmebot`, with the ID 999.
+pub layer Accounts.Stub: Accounts {
+    fn bot() -> Option<UserToken> { .Some(UserToken { user_id: "999", login: "acmebot", scopes: Vec.new(), access_token: Secret.new(""), refresh_token: Secret.new("") }) }
+    fn all() -> Vec<UserToken> { [] }
+    fn add(token: UserToken, is_bot: bool) fails { Error } {}
+    fn check() -> Vec<UserToken> fails { Error } { [] }
+}
+
+/// The bot's own user ID.
+pub fn bot_id() -> str needs { Accounts } fails { Error } {
+    let .Some(bot) = Accounts.bot() else { fail .CannotRun { detail: "nobody has signed in for the bot" } }
+    bot.user_id.clone()
+}

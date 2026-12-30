@@ -1,0 +1,59 @@
+namespace twitch.helix
+
+test "parameters go into the address, repeated and escaped" {
+    provide { twitch.Helix.Stub } {
+        let _ = get_users(login: ["alice", "bob & co"])?
+        let _ = get_streams(user_id: ["1", "2"], first: .Some(20), type: .Some(.Live))?
+        delete_chat_messages("1", "2")?
+        let paths = [request.path.clone() for request in twitch.HelixStub.requests()]
+        assert paths == ["/users?login=alice&login=bob%20%26%20co", "/streams?user_id=1&user_id=2&type=live&first=20", "/moderation/chat?broadcaster_id=1&moderator_id=2"]
+    }
+}
+
+test "what isn't set isn't sent, and an empty list is" {
+    provide { twitch.Helix.Stub } {
+        modify_channel_information("1", title: .Some("New \"title\""), tags: .Some([]))?
+        assert twitch.HelixStub.requests()[0].body == .Json(r#"{"title":"New \"title\"","tags":[]}"#)
+    }
+}
+
+test "pages are fetched until there are enough or no more" {
+    provide { twitch.Helix.Stub } {
+        twitch.HelixStub.reply("GET /streams", 200, r#"{"data":[{"id":"1"},{"id":"2"}],"pagination":{"cursor":"next"}}"#)
+        let some = collect(3) { after => try get_streams(after: after.clone()) }?
+        assert [one.id.clone() for one in some] == ["1", "2", "1"]
+        assert [request.path.clone() for request in twitch.HelixStub.requests()] == ["/streams", "/streams?after=next"]
+        for last in [r#"{"data":[],"pagination":{}}"#, r#"{"data":[]}"#, r#"{"data":[],"pagination":{"cursor":null}}"#, r#"{"data":[],"pagination":""}"#] {
+            twitch.HelixStub.reply("GET /streams", 200, last)
+            assert (collect(3) { after => try get_streams(after: after.clone()) }?).is_empty()
+        }
+    }
+}
+
+test "a layer asks as somebody else" {
+    provide { twitch.Helix.Stub } {
+        provide { twitch.Helix.As("7") } { let _ = get_polls("7")? }
+        provide { twitch.Helix.AsApp } { let _ = get_users()? }
+        let sent = twitch.HelixStub.requests()
+        assert sent[0].user_id == "7"
+        assert sent[0].token == .User
+        assert sent[1].token == .App
+    }
+}
+
+test "an error has Twitch's words, or none if it isn't Twitch that answers" {
+    provide { twitch.Helix.Stub } {
+        twitch.HelixStub.reply("GET /users", 400, r#"{"error":"Bad Request","status":400,"message":"Too many logins"}"#)
+        assert (try get_users()) == .Err(.Api(twitch.ApiError { status: 400, message: "Too many logins", route: "GET /users" }))
+        twitch.HelixStub.reply("GET /users", 502, "<html>")
+        assert (try get_users()) == .Err(.Api(twitch.ApiError { status: 502, route: "GET /users" }))
+    }
+}
+
+test "values this version has no name for are kept" {
+    provide { twitch.Helix.Stub } {
+        twitch.HelixStub.reply("GET /polls", 200, r#"{"data":[{"id":"1","status":"PAUSED","ended_at":null,"choices":[{"id":"c","votes":3}]}]}"#)
+        let poll = get_polls("1")?.data[0].clone()
+        assert poll.status == .Unknown("PAUSED") && !poll.ended_at.is_set() && poll.choices[0].votes == 3
+    }
+}

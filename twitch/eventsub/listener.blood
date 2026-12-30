@@ -1,0 +1,194 @@
+namespace twitch.eventsub
+
+/// Where a listener puts what it hears. The layer behind `twitch.run` has one.
+pub shareable service Inbox {
+    /// A connection is open, and its topics have to be subscribed to.
+    fn welcome(shard: u64, session_id: str)
+    /// False if there is no room for it.
+    fn push(news: News) -> bool
+    fn is_stopping() -> bool
+}
+
+/// How long a listener sleeps at most, before it looks whether the bot stops.
+priv const LONGEST_REST_MS: u64 = 250
+priv const CONNECT_TIMEOUT_MS: u64 = 10_000
+/// How long another server has to answer when Twitch asks the bot to move, and how long until the next try.
+priv const MOVE_TIMEOUT_MS: u64 = 5_000
+priv const MOVE_RETRY_MS: u64 = 1_000
+priv const MAX_MESSAGE_BYTES: u64 = 4_194_304
+
+priv fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+
+priv fn is_over() -> bool needs { Inbox } { Inbox.is_stopping() || std.tasks.scope_cancelled() }
+
+/// Keeps one WebSocket connection to Twitch, and opens a new one whenever it breaks, until the bot stops.
+pub fn listen(shard: u64, url: str, allow_insecure: bool) needs { twitch.ws.Host, Inbox, std.Log } {
+    let session = Session.new(random_seed())
+    let .Some(poll) = open_poll() else { return }
+    let options = twitch.ws.Dial { allow_insecure, max_message: MAX_MESSAGE_BYTES, timeout_ms: CONNECT_TIMEOUT_MS }
+    while !is_over() {
+        match (try twitch.ws.Socket.dial(url, options)) {
+            .Ok(socket) => {
+                session.opened(now_ms())
+                stay(shard, move socket, options, mut session, mut poll)
+            },
+            .Err(e) => if !is_over() { std.Log.warn("EventSub couldn't connect: $e") },
+        }
+        let until = now_ms() + session.retry_in()
+        while !is_over() && now_ms() < until { std.sys.Clock.sleep(std.time.millis(50)) }
+    }
+    let _ = try std.sys.Poll.close(mut poll)
+}
+
+/// Tries until the system has a descriptor left. `.None` if the bot stops first.
+priv fn open_poll() -> Option<std.sys.Poller> needs { std.sys.Poll, std.sys.Clock, Inbox, std.Log } {
+    while !is_over() {
+        match (try std.sys.Poll.open()) {
+            .Ok(poll) => return .Some(poll),
+            .Err(e) => std.Log.error("EventSub can't wait for its connection: $e"),
+        }
+        for _ in 0..20 { if !is_over() { std.sys.Clock.sleep(std.time.millis(250)) } }
+    }
+    .None
+}
+
+/// What reading a socket came to.
+priv enum Outcome { Quiet, Heard, Moved { url: str }, Welcomed { session_id: str }, Gone }
+
+/// Hands on what comes over one connection until it ends. When Twitch asks for another, both are read until the new one has
+/// its welcome, so nothing is lost on the way.
+priv fn stay(shard: u64, move first: twitch.ws.Socket, options: twitch.ws.Dial, mut session: Session, mut poll: std.sys.Poller)
+    needs { twitch.ws.Host, Inbox, std.Log } {
+    let current = first
+    let next: Option<twitch.ws.Socket> = .None
+    let has_topics = false
+    let next_since: u64 = 0
+    // Where Twitch wants the bot, until it's there, and when to try.
+    let move_to: Option<str> = .None
+    let move_at: u64 = 0
+    loop {
+        if is_over() { break }
+        let outcome = read(mut current, mut session)
+        if outcome is .Welcomed { session_id } {
+            // After a move, the topics have come along.
+            if !has_topics { Inbox.welcome(shard, session_id) }
+            has_topics = true
+        }
+        if outcome is .Moved { url } {
+            move_to = .Some(url.clone())
+            move_at = 0
+        }
+        if move_to is .Some(url) && next.is_none() && now_ms() >= move_at {
+            move_at = now_ms() + MOVE_RETRY_MS
+            match (try twitch.ws.Socket.dial(url, twitch.ws.Dial { timeout_ms: MOVE_TIMEOUT_MS, ..options })) {
+                .Ok(socket) => {
+                    drop_socket(std.mem.replace(mut next, .Some(socket)))
+                    next_since = now_ms()
+                },
+                // The old connection lives for 30 seconds, so there's time for more than one try.
+                .Err(e) => std.Log.warn("EventSub couldn't move to another server yet: $e"),
+            }
+        }
+        if std.mem.take(mut next) is .Some(socket) {
+            let there = read(mut socket, mut session)
+            if there is .Welcomed { .. } {
+                // What the old one still had comes first.
+                while read(mut current, mut session) is .Heard {}
+                std.mem.replace(mut current, move socket).close(1000)
+                move_to = .None
+                continue
+            }
+            if there is .Gone || now_ms() > next_since + MOVE_TIMEOUT_MS { socket.abort() } else { drop_socket(std.mem.replace(mut next, .Some(socket))) }
+        }
+        if outcome is .Gone {
+            // The new connection may just not have said hello yet.
+            match std.mem.take(mut next) {
+                .Some(socket) => {
+                    std.mem.replace(mut current, move socket).abort()
+                    continue
+                },
+                .None => {
+                    std.Log.warn("EventSub lost its connection")
+                    current.abort()
+                    drop_socket(move next)
+                    return
+                },
+            }
+        }
+        if session.is_lost(now_ms()) {
+            std.Log.warn("EventSub went silent, so the bot connects again")
+            current.abort()
+            drop_socket(move next)
+            return
+        }
+        if outcome is .Quiet { rest(current, next, mut poll) }
+    }
+    current.close(1000)
+    drop_socket(move next)
+}
+
+priv fn drop_socket(move socket: Option<twitch.ws.Socket>) needs { std.sys.Net, std.sys.Poll } {
+    match move socket {
+        .Some(old) => old.abort(),
+        .None => (),
+    }
+}
+
+/// Reads what has arrived, without waiting. It stops at a message that the caller has to act on.
+priv fn read(mut socket: twitch.ws.Socket, mut session: Session) -> Outcome needs { twitch.ws.Io, Inbox, std.Log } {
+    try {
+        let _ = socket.flush()?
+        // What an earlier read left behind comes before anything new.
+        let is_first = true
+        let has_heard = false
+        loop {
+            match socket.next()? {
+                .Message { at, .. } => {
+                    has_heard = true
+                    match session.receive(socket.view(at), now_ms()) {
+                        .Welcome { session_id } => return .Welcomed { session_id },
+                        .Reconnect { url } => return .Moved { url },
+                        // The inbox says so itself if it had no room.
+                        .News(news) => { let _ = Inbox.push(news) },
+                        .Nothing => {},
+                    }
+                },
+                .Closed { code, reason } => {
+                    std.Log.info("Twitch closed the EventSub connection: ${code ?? 0} ${std.text.from_utf8_lossy(socket.view(reason))}")
+                    return .Gone
+                },
+                .Nothing => {
+                    if !is_first { return if has_heard { .Heard } else { .Quiet } }
+                    is_first = false
+                    if !socket.fill()? { return if has_heard { .Heard } else { .Quiet } }
+                },
+            }
+        }
+    } catch {
+        e => {
+            if !is_over() { std.Log.warn("EventSub: $e") }
+            .Gone
+        },
+    }
+}
+
+/// Sleeps until one of the sockets has something, but not for long.
+priv fn rest(current: twitch.ws.Socket, next: Option<twitch.ws.Socket>, mut poll: std.sys.Poller) needs { std.sys.Poll, std.sys.Clock } {
+    let events: Vec<std.sys.PollEvent> = []
+    let first = current.raw_fd()
+    let second = if next is .Some(socket) { socket.raw_fd() } else { -1 }
+    let watched = try {
+        std.sys.Poll.register(mut poll, first, std.sys.Token { raw: 1 }, current.interest())?
+        if next is .Some(socket) { std.sys.Poll.register(mut poll, second, std.sys.Token { raw: 2 }, socket.interest())? }
+        let _ = std.sys.Poll.wait(mut poll, mut events, .Some(LONGEST_REST_MS * 1_000_000))?
+    }
+    let _ = try std.sys.Poll.deregister(mut poll, first)
+    if second >= 0 { let _ = try std.sys.Poll.deregister(mut poll, second) }
+    // A poller that fails mustn't become a busy loop.
+    if watched.is_err() { std.sys.Clock.sleep(std.time.millis(50)) }
+}
+
+priv fn random_seed() -> u64 needs { std.sys.Random, std.sys.Clock } {
+    let bytes = std.sys.Random.bytes(8) ?? []
+    if bytes.len() == 8 { std.bytes.load_u64_le(bytes, 0) } else { std.sys.Clock.now() }
+}

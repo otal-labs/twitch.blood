@@ -1,0 +1,46 @@
+namespace twitch
+
+@derive(std.Json, std.Eq, std.Show, std.Default)
+priv struct Note {
+    id: str = "",
+    @std.Json(default: true) at: Timestamp,
+    @std.Json(default: true) counts: Vec<u64>,
+    by: Option<str>,
+}
+
+test "a null or a value that doesn't fit is given up by itself, and what is around it stays" {
+    let lost: Vec<str> = []
+    let note: Note = decode_json_noting(r#"{"id":null,"at":"2024-10-18T14:42:53.064834123Z","counts":[2,"x",3],"by":null,"new":{}}"#, mut lost)?
+    assert note.id == "" && note.at.unix_ms() == 1_729_262_573_064 && note.counts == [2, 3] && note.by.is_none()
+    assert lost == ["counts[]"]
+}
+
+test "a moment that Twitch leaves empty isn't set" {
+    for text in ["\"\"", "null"] {
+        let at: Timestamp = std.json.decode(text)?
+        assert !at.is_set() && std.json.encode(at) == "\"\""
+    }
+    let odd: Note = decode_json(r#"{"id":"1","at":"soon"}"#)?
+    assert odd.id == "1" && !odd.at.is_set()
+}
+
+test "what isn't JSON is an error" {
+    for text in [r#"{"id":"1""#, "[]", "5", "<html>"] { assert (try decode_json<Note>(text)).is_err() }
+}
+
+/// A list that is wrong in thousands of places and in many ways.
+priv fn hostile_note() -> str {
+    let wrong = ["-1", "1.5", "\"x\"", "[]", "{}", "true"]
+    "{\"id\":\"1\",\"counts\":[${std.text.join(["${wrong[i % 6]},[$i]" for i in 0..2000u64], ",")}]}"
+}
+
+test "thousands of bad values cost a bounded number of tries" {
+    let lost: Vec<str> = []
+    let note: Note = decode_json_noting(hostile_note(), mut lost)?
+    assert note.id == "1" && note.counts.is_empty() && lost.len() <= 5
+}
+
+test "a secret never shows" {
+    let secret = Secret.new("made-up-token")
+    assert "$secret" == "hidden" && secret.expose() == "made-up-token"
+}

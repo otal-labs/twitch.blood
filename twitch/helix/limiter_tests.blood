@@ -1,0 +1,40 @@
+namespace twitch.helix
+
+test "a bucket lets requests go until it's empty, and then as fast as it fills" {
+    let b = Bucket {}
+    assert b.take(0) == 0
+    b.learn(600, 2, 0)
+    assert b.take(0) == 0 && b.take(0) == 0
+    // 600 a minute is one every 100 ms.
+    let wait = b.take(0)
+    assert wait > 90 && wait <= 101
+    assert b.take(wait) == 0 && b.take(wait) > 0
+    assert b.take(60_000) == 0
+}
+
+test "an answer that's late can't give points back" {
+    let b = Bucket {}
+    b.learn(600, 10, 0)
+    for _ in 0..8 { assert b.take(0) == 0 }
+    b.learn(600, 9, 0)
+    assert b.take(0) == 0 && b.take(0) == 0 && b.take(0) > 0
+}
+
+test "a 429 stops everything for as long as it says, within reason" {
+    let b = Bucket {}
+    b.block(500, 1000)
+    assert b.take(1200) == 300 && b.take(1500) == 0
+    b.block(std.u64.MAX, 2000)
+    assert b.take(2000) == 60_000
+}
+
+test "no numbers from outside overflow" (seed: u64) {
+    let random = std.rand.seeded(seed)
+    let b = Bucket {}
+    let now: u64 = 0
+    for _ in 0..200 {
+        now += random.next() % 100_000
+        b.learn(random.next() >> (random.next() % 64), random.next() >> (random.next() % 64), now)
+        assert b.take(now) <= 60_001
+    }
+}

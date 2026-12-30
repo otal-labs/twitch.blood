@@ -1,0 +1,110 @@
+namespace twitch.helix
+
+/// A request before it's sent. The functions in `twitch.helix` build these. Build one yourself for an endpoint this
+/// version doesn't have.
+@derive(std.Eq)
+pub struct Request {
+    pub method: http.Method,
+    /// The method and path without the query, for errors and tests.
+    pub route: str,
+    /// Everything after `https://api.twitch.tv/helix`, with the query.
+    pub path: str,
+    pub token: Token = .Either,
+    /// Whose token to use, as a user ID. `""` is the bot. `Helix.As` sets it.
+    pub user_id: str = "",
+    pub body: Body = .None,
+    pub host: Host = .Api,
+}
+
+/// Which kind of token an endpoint takes.
+@derive(std.Copy, std.Eq, std.Show)
+pub enum Token {
+    /// One that a user has allowed.
+    User,
+    /// The application's own.
+    App,
+    /// Either of them. It's the user's, unless there is none or `Config.act_as_app` is set.
+    Either,
+    /// A token that the backend of an extension signs itself.
+    Extension,
+    None,
+}
+
+@derive(std.Copy, std.Eq, std.Show)
+pub enum Host {
+    Api,
+    /// `https://id.twitch.tv/oauth2`, where the tokens come from.
+    Id,
+}
+
+@derive(std.Eq)
+pub enum Body {
+    None,
+    Json(str),
+    /// `name=value` pairs, for the token endpoints.
+    Fields(Vec<(str, str)>),
+}
+
+/// The JSON of the body, for tests that look at what a bot sent.
+pub fn Request.json<T: std.Json>(request: Request) -> T fails { std.json.Bad } {
+    std.json.decode(match request.body { .Json(text) => text.clone(), _ => "" })?
+}
+
+/// Twitch's answer to a request that worked.
+@derive(std.Eq)
+pub struct Response { pub status: u16, pub body: Vec<u8> = [] }
+
+pub fn Response.json<T: std.Json>(response: Response) -> T fails { twitch.Error } {
+    twitch.decode_json(response.body) catch { bad => fail twitch.Error.Decode { detail: bad.format() } }
+}
+
+@derive(std.Json)
+priv struct Data<T> { data: T }
+
+@derive(std.Json)
+priv struct ListOf<T> { @std.Json(default: true) data: Vec<T> }
+
+/// What is under `data`, for the few endpoints where that isn't a list.
+pub fn Response.data<T: std.Json>(response: Response) -> T fails { twitch.Error } {
+    let read: Data<T> = response.json()?
+    let Data { data } = move read
+    data
+}
+
+pub fn Response.list<T: std.Json>(response: Response) -> Vec<T> fails { twitch.Error } {
+    let read: ListOf<T> = response.json()?
+    let ListOf { data } = move read
+    data
+}
+
+/// The only item of a list that always has one.
+pub fn Response.first<T: std.Json>(response: Response) -> T fails { twitch.Error } {
+    let items: Vec<T> = response.list()?
+    items.reverse()
+    items.pop() catch { std.NotFound {} => fail twitch.Error.Decode { detail: "the answer is empty" } }
+}
+
+pub fn Response.text(response: Response) -> str { std.text.from_utf8_lossy(response.body) }
+
+/// Escapes everything that has a meaning in a URL.
+pub fn escaped(text: str) -> str {
+    let out = ""
+    let bytes: [u8] = text
+    for c in bytes {
+        let plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+            || c == '-' || c == '_' || c == '.' || c == '~'
+        if plain { out.push_byte(c & 0x7F) } else {
+            out.push("%")
+            out.push_byte(std.enc.hex_digit_upper((c >> 4).to_u64()) & 0x7F)
+            out.push_byte(std.enc.hex_digit_upper((c & 15).to_u64()) & 0x7F)
+        }
+    }
+    out
+}
+
+priv fn push_query(mut path: str, name: str, value: str) {
+    path.push(if path.contains("?") { "&" } else { "?" })
+    path.push(name)
+    path.push("=")
+    path.push(escaped(value))
+}

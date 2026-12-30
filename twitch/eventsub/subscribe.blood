@@ -1,0 +1,56 @@
+namespace twitch.eventsub
+
+/// Where Twitch sends the events of a subscription.
+@derive(std.Eq, std.Show)
+pub enum Target {
+    /// Only with a user's token, and all subscriptions of one session have to be from the same user.
+    Session { id: str },
+    Webhook { callback: str, secret: twitch.Secret },
+    Conduit { id: str },
+}
+
+/// Subscribes to a topic. `twitch.run` does this for `Config.events` and `Config.topics`. Webhooks and conduits take the
+/// application's token, but the users in the topic must have allowed the application its `EventKind.scopes` before.
+pub fn subscribe(topic: twitch.Topic, target: Target) -> twitch.helix.Subscription needs { twitch.Helix } fails { twitch.Error } {
+    let transport = match target {
+        .Session { id } => twitch.helix.CreateEventsubSubscriptionTransport { method: .Websocket, session_id: .Some(id.clone()) },
+        .Webhook { callback, secret } => twitch.helix.CreateEventsubSubscriptionTransport { method: .Webhook, callback: .Some(callback.clone()), secret: .Some(secret.expose().to_owned()) },
+        .Conduit { id } => twitch.helix.CreateEventsubSubscriptionTransport { method: .Conduit, conduit_id: .Some(id.clone()) },
+    }
+    let kind = topic.kind()
+    // Twitch takes drops only as a batch.
+    let is_batching_enabled = if kind == .DropEntitlementGrant { Option.Some(true) } else { Option<bool>.None }
+    let body = twitch.helix.CreateEventsubSubscriptionRequest { type: kind.type(), version: kind.version(), condition: topic.condition(), transport, is_batching_enabled }
+    twitch.Helix.execute(twitch.helix.Request {
+        method: .Post,
+        route: "POST /eventsub/subscriptions",
+        path: "/eventsub/subscriptions",
+        token: if target is .Session { .. } { .User } else { .App },
+        body: .Json(std.json.encode(body)),
+    })?.first()?
+}
+
+/// Removes the application's subscriptions that send to this address, and says how many there were. Webhook subscriptions stay
+/// when a bot ends, and with the secret they were made with. Afterwards, the next start makes new ones.
+pub fn unsubscribe_all(callback: str) -> u64 needs { twitch.Helix } fails { twitch.Error } {
+    // Only the application's own token sees them.
+    provide { twitch.Helix.AsApp } {
+        let ids: Vec<str> = []
+        let after: Option<str> = .None
+        loop {
+            let page = twitch.helix.get_eventsub_subscriptions(after: after.clone())?
+            for one in page.data { if one.transport.callback == callback { ids.push(one.id.clone()) } }
+            after = page.pagination.next()
+            if after.is_none() { break }
+        }
+        for id in ids { twitch.helix.delete_eventsub_subscription(id)? }
+        ids.len()
+    }
+}
+
+/// The condition as Twitch wants it. What isn't set is left out.
+pub fn twitch.Topic.condition(topic: twitch.Topic) -> twitch.RawJson {
+    let w = std.json.Writer.new()
+    w.object { w => for pair in twitch.condition_of(topic) { if !pair.1.is_empty() { w.field(pair.0, pair.1) } } }
+    twitch.RawJson { text: w.finish() }
+}

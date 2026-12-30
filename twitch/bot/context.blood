@@ -1,0 +1,101 @@
+namespace twitch
+
+/// A chat message, and what a bot can do about it.
+pub struct Context {
+    pub message: events.ChannelChatMessage,
+    /// The message without the `@name` that Twitch puts before a reply.
+    pub text: str,
+}
+
+pub fn Context.new(message: events.ChannelChatMessage) -> Context {
+    let text = message.message.text.clone().trim()
+    if message.reply.is_some() && text.starts_with("@") { text = text[text.find(" ") ?? text.len()..].clone().trim() }
+    Context { message: message.clone(), text }
+}
+
+pub fn Context.channel_id(ctx: Context) -> view str from { ctx } { ctx.message.broadcaster_user_id }
+/// The channel's name, as in its address.
+pub fn Context.channel(ctx: Context) -> view str from { ctx } { ctx.message.broadcaster_user_login }
+pub fn Context.user_id(ctx: Context) -> view str from { ctx } { ctx.message.chatter_user_id }
+/// The user's name as they write it themselves.
+pub fn Context.user_name(ctx: Context) -> view str from { ctx } { ctx.message.chatter_user_name }
+
+/// The highest role the user has in the channel.
+pub fn Context.role(ctx: Context) -> Role {
+    if ctx.message.chatter_user_id == ctx.message.broadcaster_user_id { return .Broadcaster }
+    let role = Role.Everyone
+    for badge in ctx.message.badges {
+        let one = match badge.set_id {
+            "broadcaster" => Role.Broadcaster,
+            "moderator" | "lead_moderator" => Role.Moderator,
+            "vip" => Role.Vip,
+            "subscriber" | "founder" => Role.Subscriber,
+            _ => Role.Everyone,
+        }
+        role = std.num.max(role, one)
+    }
+    role
+}
+
+/// Whether the message was written in another channel of a shared chat.
+pub fn Context.is_foreign(ctx: Context) -> bool {
+    if ctx.message.source_broadcaster_user_id is .Some(source) { source != ctx.message.broadcaster_user_id } else { false }
+}
+
+/// Answers the message. A text of more than 500 characters becomes several messages.
+pub fn Context.reply(ctx: Context, text: str) needs { Chat } fails { Error } {
+    write(ctx.message.broadcaster_user_id, text, .Some(ctx.message.message_id.clone()))?
+}
+
+/// Writes to the channel without pointing at the message.
+pub fn Context.say(ctx: Context, text: str) needs { Chat } fails { Error } {
+    write(ctx.message.broadcaster_user_id, text, .None)?
+}
+
+/// Writes to a channel, given its ID. It waits as long as Twitch's limits for chat demand.
+pub fn say(channel_id: str, text: str) needs { Chat } fails { Error } { write(channel_id, text, .None)? }
+
+priv fn write(channel_id: str, text: str, reply_to: Option<str>) needs { Chat } fails { Error } {
+    let sender = bot_id()?
+    for part in twitch.bot.split_text(text) {
+        loop {
+            let wait_ms = Bot.write_turn(channel_id)
+            if wait_ms == 0 { break }
+            if !Bot.nap(wait_ms) { fail .Cancelled }
+        }
+        let sent = helix.send_chat_message(broadcaster_id: channel_id.clone(), sender_id: sender.clone(), message: part.clone(), reply_parent_message_id: reply_to.clone())?
+        if !sent.is_sent {
+            let why = sent.drop_reason ?? helix.DropReason { code: .Unknown("") }
+            fail .Dropped { code: why.code.as_str().to_owned(), message: why.message.clone() }
+        }
+    }
+}
+
+/// Removes the message. The bot has to be a moderator, with the scope `moderator:manage:chat_messages`.
+pub fn Context.delete(ctx: Context) needs { Helix, Accounts } fails { Error } {
+    helix.delete_chat_messages(ctx.message.broadcaster_user_id, bot_id()?, message_id: .Some(ctx.message.message_id.clone()))?
+}
+
+/// Keeps the user from writing for up to two weeks. The bot has to be a moderator, with the scope
+/// `moderator:manage:banned_users`.
+pub fn Context.time_out(ctx: Context, seconds: u64, reason: str = "") needs { Helix, Accounts } fails { Error } {
+    let body = helix.BanUserRequest { user_id: ctx.message.chatter_user_id.clone(), duration: .Some(std.num.clamp(seconds, 1, 1_209_600).to_i64()), reason: .Some(reason.clone()) }
+    let _ = helix.ban_user(ctx.message.broadcaster_user_id, bot_id()?, body)?
+}
+
+/// Goes on only for this role and those above it.
+pub fn Context.need_role(ctx: Context, role: Role) fails { Error } {
+    if ctx.role() < role { fail .Refused { why: match role {
+        .Everyone | .Subscriber => "That is for subscribers.",
+        .Vip => "That is for VIPs.",
+        .Moderator => "That is for moderators.",
+        .Broadcaster => "That is for the broadcaster.",
+    } } }
+}
+
+/// Goes on once every `seconds` for each user. `name` tells the bot's cooldowns apart.
+pub fn Context.cooldown(ctx: Context, name: str, seconds: u64) needs { Bot } fails { Error } {
+    if Bot.take_turn("$name ${ctx.message.broadcaster_user_id} ${ctx.message.chatter_user_id}", seconds.saturating_mul(1000)) is .Some(wait_ms) {
+        fail .Refused { why: "Try again in ${wait_ms.saturating_sub(1) / 1000 + 1} seconds." }
+    }
+}

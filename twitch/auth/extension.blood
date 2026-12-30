@@ -1,0 +1,63 @@
+/// The signed tokens (JWT) of Twitch Extensions: <https://dev.twitch.tv/docs/extensions/building/backend>
+namespace twitch.auth
+
+/// What an extension's backend signs with. Both are on the extension's page in the developer console.
+@derive(std.Eq, std.Show)
+pub struct ExtensionKey {
+    /// The base64 text of the secret.
+    pub secret: twitch.Secret,
+    /// The user ID of the extension's owner.
+    pub owner_id: str,
+}
+
+/// Who a token from the extension's frontend is for.
+@derive(std.Json, std.Eq, std.Show, std.Default)
+pub struct ExtensionClaims {
+    /// When it expires, in seconds since the Unix epoch.
+    pub exp: i64 = 0,
+    pub opaque_user_id: str = "",
+    /// Empty unless the viewer has shared who they are.
+    pub user_id: str = "",
+    pub channel_id: str = "",
+    /// `broadcaster`, `moderator`, `viewer` or `external`.
+    pub role: str = "",
+    pub is_unlinked: bool = false,
+}
+
+@derive(std.Json)
+priv struct Permissions { send: Vec<str> }
+
+@derive(std.Json)
+priv struct OwnClaims { exp: i64, user_id: str, role: str, channel_id: str, pubsub_perms: Permissions }
+
+priv const HEADER: str = r#"{"alg":"HS256","typ":"JWT"}"#
+priv const LIFETIME_SECONDS: i64 = 180
+
+/// A token for the extension endpoints. `channel_id` can be empty for those that aren't about one channel.
+pub fn sign_extension_token(key: ExtensionKey, channel_id: str, now_seconds: i64) -> str fails { twitch.Error } {
+    let claims = OwnClaims { exp: now_seconds + LIFETIME_SECONDS, user_id: key.owner_id.clone(), role: "external", channel_id: channel_id.clone(), pubsub_perms: Permissions { send: ["*"] } }
+    let signed = "${std.enc.base64_str(HEADER, .UrlNoPad)}.${std.enc.base64_str(std.json.encode(claims), .UrlNoPad)}"
+    "$signed.${std.enc.base64_str(std.crypto.hmac_sha256(raw_secret(key)?, signed), .UrlNoPad)}"
+}
+
+/// Checks a token that the extension's frontend sent along, and reads it. Fails with `Refused` if it isn't from Twitch or is
+/// too old.
+pub fn read_extension_token(key: ExtensionKey, token: str, now_seconds: i64) -> ExtensionClaims fails { twitch.Error } {
+    let secret = raw_secret(key)?
+    let parts = token.split(".")
+    if parts.len() != 3 { fail .Refused { why: "That isn't a token." } }
+    let tag = std.enc.base64_decode_vec(parts[2], .UrlNoPad) ?? []
+    // The algorithm in the header is the sender's choice, so nobody looks at it.
+    if !std.crypto.hmac_sha256_verify(secret, "${parts[0]}.${parts[1]}", tag) { fail .Refused { why: "The token isn't from Twitch." } }
+    let body = std.enc.base64_decode_vec(parts[1], .UrlNoPad) ?? []
+    let claims: ExtensionClaims = twitch.decode_json(body) catch { _ => fail .Refused { why: "The token has no claims." } }
+    if claims.exp <= now_seconds { fail .Refused { why: "The token has expired." } }
+    claims
+}
+
+priv fn raw_secret(key: ExtensionKey) -> Vec<u8> fails { twitch.Error } {
+    let raw = std.enc.base64_decode_vec(key.secret.expose(), .Standard) ?? []
+    // Anybody could sign with an empty key.
+    if raw.is_empty() { fail .Invalid { detail: "the extension's secret isn't base64 text" } }
+    raw
+}

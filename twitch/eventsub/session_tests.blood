@@ -1,0 +1,56 @@
+namespace twitch.eventsub
+
+priv fn message(kind: str, payload: str, id: str = "m1") -> str {
+    "{\"metadata\":{\"message_id\":\"$id\",\"message_type\":\"$kind\",\"message_timestamp\":\"2024-07-19T14:56:51.634234626Z\"},\"payload\":$payload}"
+}
+
+priv const FOLLOW: str = r#"{"subscription":{"id":"s1","status":"enabled","type":"channel.follow","version":"2","cost":0,"condition":{"broadcaster_user_id":"1","moderator_user_id":"999"},"transport":{"method":"websocket","session_id":"abc"},"created_at":"2024-11-16T10:11:12.464757833Z"},"event":{"user_id":"7","user_login":"alice","user_name":"Alice","broadcaster_user_id":"1","broadcaster_user_login":"acme","broadcaster_user_name":"Acme","followed_at":"2024-07-15T18:16:11.17106713Z"}}"#
+
+test "a session says hello, hands on each event once and notices silence" {
+    let s = Session.new(1)
+    s.opened(1000)
+    assert s.receive(message("session_welcome", r#"{"session":{"id":"abc","status":"connected","keepalive_timeout_seconds":10,"reconnect_url":null}}"#), 1000) == .Welcome { session_id: "abc" }
+    let .News(.Event { subscription, event: .ChannelFollow(follow) }) = s.receive(message("notification", FOLLOW), 2000) else { fail std.NotFound {} }
+    assert follow.user_name == "Alice" && follow.followed_at.is_set() && subscription.id == "s1"
+    assert s.receive(message("notification", FOLLOW), 2500) == .Nothing
+    assert s.receive(message("notification", FOLLOW, "m2"), 3000) is .News(_)
+    assert !s.is_lost(17_999) && s.is_lost(18_000)
+    assert s.receive(message("session_keepalive", "{}"), 17_000) == .Nothing
+    assert !s.is_lost(31_999)
+}
+
+test "Twitch can ask for another connection or end a subscription" {
+    let s = Session.new(1)
+    let moved = message("session_reconnect", r#"{"session":{"id":"abc","status":"reconnecting","keepalive_timeout_seconds":null,"reconnect_url":"wss://example.com/x"}}"#)
+    assert s.receive(moved, 0) == .Reconnect { url: "wss://example.com/x" }
+    let .News(.Revoked(ended)) = s.receive(message("revocation", FOLLOW.replace("enabled", "authorization_revoked")), 0) else { fail std.NotFound {} }
+    assert ended.status == .AuthorizationRevoked
+}
+
+test "a kind of event that this version doesn't know arrives as JSON" {
+    let s = Session.new(1)
+    let .News(.Event { event: .Unknown { type, version, data }, .. }) = s.receive(message("notification", FOLLOW.replace("\"version\":\"2\"", "\"version\":\"9\"")), 0) else { fail std.NotFound {} }
+    assert type == "channel.follow" && version == "9" && data.text.contains("Alice")
+}
+
+test "what isn't a message of Twitch's is left alone" {
+    let s = Session.new(1)
+    for text in ["", "{", "[]", "{\"metadata\":5}", message("notification", "{}"), message("session_welcome", "null"), message("new_kind", "{}", "m9")] {
+        assert s.receive(text, 0) == .Nothing
+    }
+}
+
+test "waits grow up to a minute, and start again after a welcome" {
+    let s = Session.new(5)
+    let last: u64 = 0
+    for _ in 0..12 { last = s.retry_in() }
+    assert last >= 30_000 && last <= 60_000
+    let _ = s.receive(message("session_welcome", r#"{"session":{"id":"abc"}}"#), 0)
+    assert s.retry_in() <= 500
+}
+
+test "only so many message IDs are kept" {
+    let seen = Seen {}
+    for i in 0..5000u64 { assert seen.is_new("$i") }
+    assert !seen.is_new("4999") && seen.is_new("0") && seen.ids.len() == REMEMBERED
+}

@@ -1,0 +1,149 @@
+/// Getting, checking and giving back tokens: <https://dev.twitch.tv/docs/authentication>
+namespace twitch.auth
+
+/// What Twitch answers when somebody has signed in.
+@derive(std.Json, std.Eq, std.Show, std.Default)
+pub struct Tokens {
+    @std.Json(default: true) pub access_token: twitch.Secret,
+    @std.Json(default: true) pub refresh_token: twitch.Secret,
+    /// In seconds.
+    pub expires_in: i64 = 0,
+}
+
+/// Whose an access token is and what it's good for.
+@derive(std.Json, std.Eq, std.Show, std.Default)
+pub struct Validation {
+    pub client_id: str = "",
+    /// Empty for the application's own token, as `user_id` is.
+    pub login: str = "",
+    pub user_id: str = "",
+    @std.Json(default: true) pub scopes: Vec<twitch.Scope>,
+    pub expires_in: i64 = 0,
+}
+
+/// A sign-in on another device that has begun.
+@derive(std.Json, std.Eq, std.Show, std.Default)
+pub struct DeviceCode {
+    @std.Json(default: true) pub device_code: twitch.Secret,
+    /// What the user enters, unless they open `verification_uri`, which has it already.
+    pub user_code: str = "",
+    pub verification_uri: str = "",
+    pub expires_in: i64 = 0,
+    /// How many seconds to wait between two tries.
+    pub interval: i64 = 0,
+}
+
+pub struct AuthorizeOptions {
+    /// Comes back with the user. Compare it, or somebody could slip their own account to your user.
+    pub state: str,
+    /// Asks the user even if they've agreed before.
+    pub force_verify: bool = false,
+    /// From `code_challenge`, for an application without a secret.
+    pub code_challenge: str = "",
+}
+
+/// Where to send a user's browser. Twitch sends it back to `redirect_uri` with a `code` for `exchange_code`.
+pub fn authorize_url(client_id: str, redirect_uri: str, scopes: Vec<twitch.Scope>, options: AuthorizeOptions) -> str {
+    let url = "https://id.twitch.tv/oauth2/authorize?response_type=code&client_id=${twitch.helix.escaped(client_id)}"
+    url.push("&redirect_uri=${twitch.helix.escaped(redirect_uri)}&scope=${twitch.helix.escaped(scope_text(scopes))}")
+    url.push("&state=${twitch.helix.escaped(options.state)}")
+    if options.force_verify { url.push("&force_verify=true") }
+    if !options.code_challenge.is_empty() { url.push("&code_challenge=${twitch.helix.escaped(options.code_challenge)}&code_challenge_method=S256") }
+    url
+}
+
+/// The hash of a verifier of 43 to 128 random letters and digits (PKCE). Give the verifier itself to `exchange_code`.
+pub fn code_challenge(verifier: str) -> str { std.enc.base64_str(std.crypto.sha256(std.bytes.of_str(verifier)), .UrlNoPad) }
+
+/// Turns the `code` that a user brings back into tokens. Pass them to `keep`.
+pub fn exchange_code(code: str, redirect_uri: str, code_verifier: str = "") -> Tokens needs { twitch.Helix, twitch.Settings } fails { twitch.Error } {
+    let fields = client_fields(twitch.Settings.read())
+    fields.push(("grant_type", "authorization_code"))
+    fields.push(("code", code.clone()))
+    fields.push(("redirect_uri", redirect_uri.clone()))
+    if !code_verifier.is_empty() { fields.push(("code_verifier", code_verifier.clone())) }
+    twitch.Helix.execute(ask("/token", move fields))?.json()?
+}
+
+/// Starts a sign-in where the user opens a link on any device. It needs no web server.
+pub fn start_device_sign_in(scopes: Vec<twitch.Scope>) -> DeviceCode needs { twitch.Helix, twitch.Settings } fails { twitch.Error } {
+    let fields: Vec<(str, str)> = [("client_id", twitch.Settings.read().client_id.clone()), ("scopes", scope_text(scopes))]
+    twitch.Helix.execute(ask("/device", move fields))?.json()?
+}
+
+/// The tokens, or `.None` as long as the user hasn't agreed.
+pub fn poll_device_sign_in(code: DeviceCode, scopes: Vec<twitch.Scope>) -> Option<Tokens> needs { twitch.Helix, twitch.Settings } fails { twitch.Error } {
+    let fields = client_fields(twitch.Settings.read())
+    fields.push(("scopes", scope_text(scopes)))
+    fields.push(("device_code", code.device_code.expose().to_owned()))
+    fields.push(("grant_type", "urn:ietf:params:oauth:grant-type:device_code"))
+    let answer = twitch.Helix.execute(ask("/token", move fields)) catch {
+        // One lost answer mustn't end a sign-in that somebody is in the middle of.
+        twitch.Error.Api(error) if error.message == "authorization_pending" || error.status >= 500 => return .None,
+        twitch.Error.Transport { .. } => return .None,
+        _ => ?,
+    }
+    .Some(answer.json()?)
+}
+
+/// New tokens for a user. `Helix.Live` does this by itself for the users that `keep` was given.
+pub fn refresh(refresh_token: twitch.Secret) -> Tokens needs { twitch.Helix, twitch.Settings } fails { twitch.Error } {
+    let tokens: Tokens = twitch.Helix.execute(refresh_request(twitch.Settings.read(), refresh_token))?.json()?
+    if tokens.refresh_token.is_empty() { tokens.refresh_token = refresh_token.clone() }
+    tokens
+}
+
+/// Fails with `Api` and the status 401 if the token isn't good any more.
+pub fn validate(token: twitch.Secret) -> Validation needs { twitch.Helix } fails { twitch.Error } {
+    twitch.Helix.execute(validation_request(token))?.json()?
+}
+
+/// Makes a token useless, for example when a user signs out.
+pub fn revoke(token: twitch.Secret) needs { twitch.Helix, twitch.Settings } fails { twitch.Error } {
+    let fields: Vec<(str, str)> = [("client_id", twitch.Settings.read().client_id.clone()), ("token", token.expose().to_owned())]
+    let _ = twitch.Helix.execute(ask("/revoke", move fields))?
+}
+
+/// Finds out whose the tokens are, and has the bot act for that user from now on.
+pub fn keep(tokens: Tokens, is_bot: bool = false) -> twitch.UserToken needs { twitch.Helix, twitch.Accounts } fails { twitch.Error } {
+    let whose = validate(tokens.access_token)?
+    let token = twitch.UserToken {
+        user_id: whose.user_id.clone(), login: whose.login.clone(), scopes: whose.scopes.clone(),
+        access_token: tokens.access_token.clone(), refresh_token: tokens.refresh_token.clone(),
+    }
+    twitch.Accounts.add(token, is_bot)?
+    token
+}
+
+// What the layer behind `twitch.Helix` sends by itself.
+
+pub fn refresh_request(config: twitch.Config, refresh_token: twitch.Secret) -> twitch.helix.Request {
+    let fields = client_fields(config)
+    fields.push(("grant_type", "refresh_token"))
+    fields.push(("refresh_token", refresh_token.expose().to_owned()))
+    ask("/token", move fields)
+}
+
+pub fn app_request(config: twitch.Config) -> twitch.helix.Request {
+    let fields = client_fields(config)
+    fields.push(("grant_type", "client_credentials"))
+    ask("/token", move fields)
+}
+
+pub fn validation_request(token: twitch.Secret) -> twitch.helix.Request {
+    // The layer sends a body like this one as a header.
+    twitch.helix.Request { method: .Get, route: "GET /validate", path: "/validate", token: .None, host: .Id, body: .Fields([("access_token", token.expose().to_owned())]) }
+}
+
+priv fn ask(path: str, move fields: Vec<(str, str)>) -> twitch.helix.Request {
+    twitch.helix.Request { method: .Post, route: "POST $path", path: path.clone(), token: .None, host: .Id, body: .Fields(move fields) }
+}
+
+/// Leaves out the secret of an application that has none.
+priv fn client_fields(config: twitch.Config) -> Vec<(str, str)> {
+    let fields: Vec<(str, str)> = [("client_id", config.client_id.clone())]
+    if !config.client_secret.is_empty() { fields.push(("client_secret", config.client_secret.expose().to_owned())) }
+    fields
+}
+
+priv fn scope_text(scopes: Vec<twitch.Scope>) -> str { std.text.join([scope.as_str().to_owned() for scope in scopes], " ") }

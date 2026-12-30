@@ -1,0 +1,20 @@
+namespace twitch
+
+/// Talks to Twitch over `http.Client`, which keeps its connections open. Requests can run at the same time: those that would
+/// go over a limit wait their turn. It gets a new token when one has expired, and tries again after a 429 or, where doing it
+/// twice does no harm, after a lost connection or an error on Twitch's side.
+pub layer Helix.Live: Helix, Accounts needs { http.Client, std.sys.Clock, std.sys.Fs, Settings } fails { Error } {
+    let keys: std.sync.Mutex<helix.Keys> = helix.open_keys()?
+    defer helix.drop_keys(move keys)
+    let turn: std.sync.Mutex<u64> = helix.new_turn()
+    defer helix.drop_turn(move turn)
+    let line: std.sync.Mutex<helix.Line> = helix.new_line()
+    defer helix.drop_line(move line)
+
+    fn execute(request: helix.Request) -> helix.Response fails { Error } { helix.send(line, keys, turn, request)? }
+    fn hurry(is_on: bool) { helix.hurry_line(line, is_on) }
+    fn bot() -> Option<UserToken> { helix.bot_of(keys) }
+    fn all() -> Vec<UserToken> { helix.users_of(keys) }
+    fn add(token: UserToken, is_bot: bool) fails { Error } { helix.add_user(keys, token, is_bot)? }
+    fn check() -> Vec<UserToken> fails { Error } { helix.check_users(keys, turn)? }
+}

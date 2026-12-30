@@ -1,0 +1,115 @@
+namespace twitch
+
+/// What a bot is made of. The defaults suit one that answers commands in chat.
+pub struct Config {
+    /// The application's ID from <https://dev.twitch.tv/console>. `Config.from_env` reads it from the environment.
+    pub client_id: str,
+    /// Leave it empty for an application of the type Public, which has none. Webhooks and conduits need one.
+    pub client_secret: Secret = Secret.new(""),
+    /// The bot's own tokens, for the first start. Without them, `twitch.run` shows a link to sign the bot in with.
+    pub access_token: Secret = Secret.new(""),
+    pub refresh_token: Secret = Secret.new(""),
+    /// Where tokens are kept between two runs. Whoever can read it can act as the bot. `""` forgets them at the end, and then
+    /// somebody has to sign in at every start.
+    pub token_file: str = "twitch-tokens.json",
+    /// The names of the channels the bot is in, as in their addresses. Empty is the bot's own.
+    pub channels: Vec<str> = [],
+    /// What commands start with.
+    pub prefix: str = "!",
+    /// The events the handler wants of every channel, besides chat messages. They also choose what the bot asks for when it
+    /// signs in.
+    pub events: Vec<EventKind> = [],
+    /// Events that aren't about one of `channels`, or that need another condition.
+    pub topics: Vec<Topic> = [],
+    /// What else the bot asks for when it signs in, such as `.ModeratorManageBannedUsers` to time somebody out.
+    pub more_scopes: Vec<Scope> = [],
+    /// Whether to read chat. Without it, the bot only gets `events` and `topics`.
+    pub chat: bool = true,
+    /// Whether to see messages that came from another channel of a shared chat. Every bot in such a chat gets them, so with
+    /// this on, a user gets an answer from each.
+    pub foreign_chat: bool = false,
+    pub transport: Transport = .WebSocket,
+    /// Uses the application's token wherever it can. The bot then has a badge, but every broadcaster has to allow it with the
+    /// scope `channel:bot` or make it a moderator.
+    pub act_as_app: bool = false,
+    /// How fast the bot may write.
+    pub chat_limit: ChatLimit = .Regular,
+    /// Go to the handler as `Update.Timer` again and again.
+    pub timers: Vec<Timer> = [],
+    /// How many handlers can run at once. Each has a thread.
+    pub handlers: u64 = 16,
+    /// How many events may wait while all handlers are busy. Past it new ones are dropped, and the log says so.
+    pub queued_events: u64 = 10_000,
+    /// For the endpoints of a Twitch Extension.
+    pub extension: Option<auth.ExtensionKey> = .None,
+    /// Other servers than Twitch's, such as those of the Twitch CLI. Tokens then travel in the clear.
+    pub api_url: Option<str> = .None,
+    pub id_url: Option<str> = .None,
+    pub eventsub_url: Option<str> = .None,
+}
+
+/// How events come to the bot.
+@derive(std.Eq, std.Show)
+pub enum Transport {
+    /// The bot connects to Twitch. For up to 300 subscriptions, of which only 10 can be for users who haven't signed in with the
+    /// application, such as `StreamOnline` for a stranger's channel.
+    WebSocket,
+    /// Twitch sends every event to `callback`, a public `https://` address. Run the bot with `twitch.serve`. The secret is 10
+    /// to 100 characters that only the bot knows.
+    Webhook { callback: str, secret: Secret },
+    /// Twitch spreads the events over `shards` connections, which can be in several processes. This one has those from
+    /// `first` up to, but not including, `end`. Without an `id`, it takes the application's first conduit or makes one, which only works for a single process.
+    Conduit { id: str = "", shards: u64 = 1, first: u64 = 0, end: Option<u64> = .None },
+}
+
+/// Twitch ignores a bot for an hour that writes faster.
+@derive(std.Copy, std.Eq, std.Show)
+pub enum ChatLimit {
+    /// 20 messages in 30 seconds, and one a second in each channel.
+    Regular,
+    /// 100 messages in 30 seconds. Only if the bot is a moderator, a VIP or the broadcaster in all of its channels.
+    Moderator,
+    /// 7500 messages in 30 seconds, and one a second in each channel. Only for bots that Twitch has verified.
+    Verified,
+}
+
+@derive(std.Eq, std.Show)
+pub struct Timer { pub name: str, pub minutes: u64 }
+
+/// A `Config` from the environment variables TWITCH_CLIENT_ID, TWITCH_CLIENT_SECRET, TWITCH_ACCESS_TOKEN,
+/// TWITCH_REFRESH_TOKEN and TWITCH_CHANNELS, which is a list with commas. Only the first has to be there. For more, write
+/// `twitch.Config { events: [.ChannelFollow], ..twitch.Config.from_env() }`.
+pub fn Config.from_env() -> Config needs { std.sys.Env } {
+    Config {
+        client_id: variable("TWITCH_CLIENT_ID"),
+        client_secret: Secret.new(variable("TWITCH_CLIENT_SECRET")),
+        access_token: Secret.new(variable("TWITCH_ACCESS_TOKEN")),
+        refresh_token: Secret.new(variable("TWITCH_REFRESH_TOKEN")),
+        channels: [name.trim() for name in variable("TWITCH_CHANNELS").split(",") if !name.trim().is_empty()],
+    }
+}
+
+priv fn variable(name: str) -> str needs { std.sys.Env } { (std.sys.Env.var(name) ?? "").trim() }
+
+/// Everything the bot's user has to agree to.
+pub fn Config.scopes(config: Config) -> Vec<Scope> {
+    let all: Vec<Scope> = []
+    if config.chat { all.push(.UserReadChat); all.push(.UserWriteChat) }
+    if config.act_as_app || config.transport != .WebSocket { all.push(.UserBot) }
+    for kind in config.events { all.append_move(kind.scopes()) }
+    for topic in config.topics { all.append_move(topic.kind().scopes()) }
+    for scope in config.more_scopes { all.push(scope.clone()) }
+    let once: Vec<Scope> = []
+    for scope in move all { if !once.contains(scope) { once.push(scope) } }
+    once
+}
+
+/// Where the layers of `twitch.Live` read the bot's `Config`.
+pub shareable service Settings { fn read() -> Config }
+
+pub layer Settings.Of(move config: Config): Settings {
+    fn read() -> Config { config.clone() }
+}
+
+/// Everything `twitch.run` needs. Provide it together with `http.Client.Host` and `Settings.Of(...)`.
+pub bundle Live = { LogToStderr, Helix.Live, Bot.Live }

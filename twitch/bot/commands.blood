@@ -1,0 +1,123 @@
+namespace twitch
+
+/// An enum of a bot's commands. Each variant is a command, its fields are what the user writes behind it, and its doc comment
+/// says what it does.
+///
+/// ```blood
+/// @derive(twitch.Commands)
+/// enum Command {
+///     /// Rolls a die
+///     Roll { sides: u64 = 6 },
+///     /// Points at another channel
+///     @twitch.Commands(aliases: "so", role: .Moderator)
+///     Shoutout { who: twitch.Login },
+/// }
+/// ```
+///
+/// A name is the variant's in snake_case. A field is optional if it's an `Option` or has a default, and those come last. Its type
+/// is one that has `Argument`. Text in the last place takes the rest of the message; anywhere else, more than one word needs
+/// quotes around it.
+@deriver(
+    twitch.bot.derive_commands,
+    attrs: twitch.bot.CommandAttrs,
+    uses: [
+        twitch.bot.definitions, twitch.bot.required, twitch.bot.optional, twitch.bot.with_default, twitch.bot.key_of,
+        twitch.bot.unknown_command,
+    ],
+)
+pub trait Commands {
+    fn definitions() -> Vec<CommandDefinition>;
+    fn read(call: bot.Call) -> Self from {} fails { CommandError };
+}
+
+/// Who may use a command. Each role includes those after it.
+@derive(std.Copy, std.Eq, std.Ord, std.Show, std.Json)
+pub enum Role { Everyone, Subscriber, Vip, Moderator, Broadcaster }
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct CommandDefinition {
+    pub name: str,
+    pub aliases: Vec<str> = [],
+    /// The doc comment on one line.
+    pub description: str = "",
+    /// Such as `roll [sides]`, without the prefix.
+    pub usage: str = "",
+    pub role: Role = .Everyone,
+    /// How many seconds the command rests in a channel after each use. The broadcaster and moderators don't wait.
+    pub cooldown: u64 = 0,
+}
+
+@derive(std.Eq, std.Show)
+pub enum CommandError {
+    UnknownCommand { name: str },
+    MissingArgument { name: str },
+    WrongArgument { name: str, expected: str },
+}
+
+/// The commands of a bot that has none.
+pub struct NoCommands {}
+
+impl Commands for NoCommands {
+    fn definitions() -> Vec<CommandDefinition> { [] }
+    fn read(call: bot.Call) -> Self fails { CommandError } { fail .UnknownCommand { name: call.name.clone() } }
+}
+
+/// A type that a command's field can have.
+pub trait Argument {
+    /// `.None` if `text` isn't one of these.
+    fn from_text(text: str) -> Option<Self> from {};
+    /// What a wrong value is told it should have been, such as "a whole number".
+    fn expected() -> str from {};
+}
+
+/// The name of a user or channel. `@Alice` is `alice`.
+@derive(std.Eq, std.Hash, std.Show)
+pub struct Login { pub name: str }
+
+/// Looks the user up. Fails with `Refused` if there is nobody with this name.
+pub fn Login.user(login: Login) -> helix.User needs { Helix } fails { Error } {
+    let found = helix.get_users(login: [login.name.clone()])?
+    found.pop() catch { std.NotFound {} => fail Error.Refused { why: "There is nobody called ${login.name}." } }
+}
+
+impl Argument for Login {
+    fn from_text(text: str) -> Option<Self> {
+        let name = std.text.ascii_lower_str(if text.starts_with("@") { text[1..].clone() } else { text.clone() })
+        let bytes: [u8] = name
+        if bytes.len() == 0 || bytes.len() > 25 { return .None }
+        for c in bytes { if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_') { return .None } }
+        .Some(Login { name })
+    }
+    fn expected() -> str { "a user's name" }
+}
+
+impl Argument for str {
+    fn from_text(text: str) -> Option<Self> { .Some(text.clone()) }
+    fn expected() -> str { "text" }
+}
+
+impl Argument for i64 {
+    fn from_text(text: str) -> Option<Self> { try std.num.parse_i64(text) }
+    fn expected() -> str { "a whole number" }
+}
+
+impl Argument for u64 {
+    fn from_text(text: str) -> Option<Self> { try std.num.parse_u64(text) }
+    fn expected() -> str { "a whole number from 0" }
+}
+
+impl Argument for f64 {
+    fn from_text(text: str) -> Option<Self> { try std.num.parse_f64(text) }
+    fn expected() -> str { "a number" }
+}
+
+impl Argument for bool {
+    fn from_text(text: str) -> Option<Self> {
+        match std.text.ascii_lower_str(text) { "on" | "yes" | "true" => .Some(true), "off" | "no" | "false" => .Some(false), _ => .None }
+    }
+    fn expected() -> str { "on or off" }
+}
+
+/// Makes an enum without fields an `Argument`. The user writes the variant's name in snake_case.
+@deriver(twitch.bot.derive_choice, outputs: ["default", "impl twitch.Argument for {T}"], uses: [twitch.Argument])
+pub trait Choice {}

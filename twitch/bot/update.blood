@@ -1,0 +1,45 @@
+namespace twitch
+
+/// What a bot's handler gets. `C` is the enum with its commands.
+pub enum Update<C> {
+    Command { ctx: view Context, command: C },
+    /// A chat message that isn't one of the bot's commands.
+    Message(view Context),
+    /// One of `Config.events` or `Config.topics`.
+    Event(Event),
+    /// One of `Config.timers`, by its name.
+    Timer(str),
+    /// Twitch has ended a subscription, for example because the broadcaster has taken back their permission. The log says so
+    /// too.
+    Revoked(helix.Subscription),
+}
+
+/// Runs `handler` for one event, as `run` does for every event. If it fails, the log gets the error, and the user hears of it only if
+/// it's a `Refused`.
+///
+/// Commands of users without the role for it and those on cooldown are left alone, because an answer to each would fill the chat.
+pub fn handle<C: Commands>(move event: Event, handler: (Update<C>) -> Result<(), Error> from { handler })
+    needs { Chat, Settings, std.Log } {
+    let message = match move event {
+        .ChannelChatMessage(message) => message,
+        other => return bot.note("an event", handler(Update<C>.Event(other))),
+    }
+    let settings = Settings.read()
+    let ctx = Context.new(message)
+    // Its own messages come back to the bot, and answering them would never end.
+    if bot.is_own(ctx) || ctx.is_foreign() && !settings.foreign_chat { return }
+    let .Some((name, rest)) = bot.command_in(ctx.text, settings.prefix) else { return bot.note("a message", handler(Update<C>.Message(ctx))) }
+    let .Some(command) = bot.find_command(C.definitions(), name) else { return bot.note("a message", handler(Update<C>.Message(ctx))) }
+    let role = ctx.role()
+    if role < command.role { return }
+    if command.cooldown > 0 && role < .Moderator && Bot.take_turn("command ${command.name} ${ctx.channel_id()}", command.cooldown.saturating_mul(1000)).is_some() { return }
+    match (try C.read(bot.Call.new(command.name, rest))) {
+        .Ok(read) => bot.answer(ctx, command.name, handler(Update<C>.Command { ctx, command: read })),
+        .Err(error) => bot.answer_misfit(ctx, settings.prefix, command, error),
+    }
+}
+
+/// The commands of `C` in one line, for a command that lists them. `role` is who asks.
+pub fn list_commands<C: Commands>(prefix: str, role: Role) -> str {
+    std.text.join(["$prefix${one.name}" for one in C.definitions() if one.role <= role], " ")
+}

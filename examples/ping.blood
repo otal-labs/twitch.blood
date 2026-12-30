@@ -1,0 +1,19 @@
+/// The smallest bot: it answers `!ping` in its own channel, or in those of TWITCH_CHANNELS.
+namespace examples.ping
+
+@derive(twitch.Commands)
+enum Command {
+    /// Checks that the bot is awake
+    Ping,
+}
+
+pub fn main() needs { std.sys.Env } fails { twitch.Error } {
+    provide { http.Client.Host, twitch.Settings.Of(twitch.Config.from_env()), twitch.Live } {
+        twitch.run<Command>() { update =>
+            match update {
+                .Command { ctx, command: .Ping } => try ctx.reply("Pong!"),
+                _ => .Ok(()),
+            }
+        }?
+    }
+}

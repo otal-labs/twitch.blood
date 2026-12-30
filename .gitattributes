@@ -1,0 +1,6 @@
+* text=auto eol=lf
+*.blood linguist-detectable
+twitch/helix/generated/** linguist-generated
+twitch/eventsub/generated/** linguist-generated
+twitch/auth/generated/** linguist-generated
+tools/gen/spec.json linguist-generated

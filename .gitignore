@@ -1,0 +1,10 @@
+.blood/
+/build/
+node_modules/
+/examples/from_docs_tests.blood
+
+/website/dist/
+/website/.astro/
+
+# The tokens of a bot run from here.
+twitch-tokens.json

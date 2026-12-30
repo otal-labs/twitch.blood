@@ -1,0 +1,51 @@
+namespace twitch.helix
+
+/// The points that one token has left. Twitch gives each token a bucket that fills up evenly over a minute, and says in
+/// every answer how full it is. It does no I/O: the caller passes in the time, in milliseconds on a clock that doesn't jump.
+@derive(std.Copy, std.Default)
+pub struct Bucket {
+    /// How many points it holds, or 0 as long as no answer has said.
+    limit: u64 = 0,
+    /// In thousandths of a point.
+    points: u64 = 0,
+    at: u64 = 0,
+    blocked_until: u64 = 0,
+}
+
+priv const MINUTE_MS: u64 = 60_000
+
+/// Takes a point for one request, or says how many milliseconds there are until the next one.
+pub fn Bucket.take(mut b: Bucket, now: u64) -> u64 {
+    if b.blocked_until > now { return b.blocked_until - now }
+    if b.limit == 0 { return 0 }
+    b.fill(now)
+    if b.points < 1000 { return (1000 - b.points) * MINUTE_MS / (b.limit * 1000) + 1 }
+    b.points -= 1000
+    0
+}
+
+priv fn Bucket.fill(mut b: Bucket, now: u64) {
+    // Past a minute it's full, and the product can't overflow.
+    let passed = std.num.min(now.saturating_sub(b.at), MINUTE_MS)
+    b.points = std.num.min(b.points + passed * b.limit * 1000 / MINUTE_MS, b.limit * 1000)
+    b.at = now
+}
+
+/// Notes what an answer said. Answers can come in another order than Twitch counted them, and requests on the way are
+/// already taken off here, so the lower count is right.
+pub fn Bucket.learn(mut b: Bucket, limit: u64, remaining: u64, now: u64) {
+    // A sane limit, so that no header can make the sums overflow.
+    if limit == 0 || limit > 1_000_000_000 { return }
+    let left = std.num.min(remaining, limit) * 1000
+    if b.limit == limit {
+        b.fill(now)
+        b.points = std.num.min(b.points, left)
+    } else {
+        b.limit = limit
+        b.points = left
+        b.at = now
+    }
+}
+
+/// After a 429, nothing goes for this long.
+pub fn Bucket.block(mut b: Bucket, for_ms: u64, now: u64) { b.blocked_until = std.num.max(b.blocked_until, now + std.num.clamp(for_ms, 1, MINUTE_MS)) }

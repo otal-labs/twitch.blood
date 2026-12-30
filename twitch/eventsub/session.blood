@@ -1,0 +1,69 @@
+namespace twitch.eventsub
+
+/// What one WebSocket session has to know. It does no I/O: messages and the time go in, and what to do comes out. Times are
+/// milliseconds on a clock that doesn't jump.
+pub struct Session {
+    priv seen: Seen = Seen {},
+    /// When to give the connection up, unless something comes.
+    priv deadline: u64 = 0,
+    priv keepalive_ms: u64 = WELCOME_MS,
+    /// How often in a row it couldn't connect or was dropped before the welcome.
+    priv failures: u64 = 0,
+    priv random: std.rand.Rng,
+}
+
+/// How long the welcome may take.
+priv const WELCOME_MS: u64 = 15_000
+/// How much later than promised a keepalive may come.
+priv const LATE_MS: u64 = 5_000
+priv const LONGEST_RETRY_MS: u64 = 60_000
+
+@derive(std.Eq, std.Show)
+pub enum Received {
+    /// The connection is open. Topics have to be subscribed to with this ID within ten seconds.
+    Welcome { session_id: str },
+    News(News),
+    /// Twitch wants the bot to connect to this URL, and closes the old connection after 30 seconds.
+    Reconnect { url: str },
+    /// Nothing that anybody has to know about.
+    Nothing,
+}
+
+pub fn Session.new(seed: u64) -> Session { Session { random: std.rand.seeded(seed) } }
+
+/// Has to be called when a connection opens.
+pub fn Session.opened(mut s: Session, now: u64) {
+    s.keepalive_ms = WELCOME_MS
+    s.deadline = now + WELCOME_MS
+}
+
+/// Whether the connection has been silent for too long.
+pub fn Session.is_lost(s: Session, now: u64) -> bool { now >= s.deadline }
+
+pub fn Session.receive(mut s: Session, text: [u8], now: u64) -> Received {
+    let message: Message = twitch.decode_json(text) ?? std.Default.default()
+    s.deadline = now + s.keepalive_ms + LATE_MS
+    let kind = message.metadata.message_type
+    if kind == "session_welcome" {
+        let .Some(info) = message.payload.session else { return .Nothing }
+        s.failures = 0
+        s.keepalive_ms = std.num.clamp(info.keepalive_timeout_seconds ?? 10, 1, 600).to_u64() * 1000
+        s.deadline = now + s.keepalive_ms + LATE_MS
+        return .Welcome { session_id: info.id.clone() }
+    }
+    if kind == "session_reconnect" {
+        if message.payload.session is .Some(info) { if info.reconnect_url is .Some(url) { return .Reconnect { url: url.clone() } } }
+        return .Nothing
+    }
+    if kind != "notification" && kind != "revocation" { return .Nothing }
+    if !s.seen.is_new(message.metadata.message_id) { return .Nothing }
+    if kind == "revocation" { return if message.payload.subscription is .Some(ended) { .News(.Revoked(ended.clone())) } else { .Nothing } }
+    if event_of(message.payload) is .Some(news) { .News(news) } else { .Nothing }
+}
+
+/// How long to wait before the next try, after a connection has ended. It grows each time, and no two bots wait equally long.
+pub fn Session.retry_in(mut s: Session) -> u64 {
+    let longest = std.num.min(500u64 << std.num.min(s.failures, 10), LONGEST_RETRY_MS)
+    s.failures += 1
+    longest / 2 + s.random.next() % (longest / 2 + 1)
+}

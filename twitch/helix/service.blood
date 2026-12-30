@@ -1,0 +1,67 @@
+namespace twitch
+
+/// Sends requests to the Twitch API. The functions in `twitch.helix` use it, such as `twitch.helix.get_users`.
+/// `Helix.Live` is the real one, and `Helix.Stub` is for a bot's own tests.
+pub shareable service Helix {
+    /// Adds the token, waits for the rate limits, sends the request, and answers if it worked.
+    fn execute(request: helix.Request) -> helix.Response fails { Error }
+    /// While it's on, a request that has to wait fails with `Cancelled` instead. `twitch.run` turns it on when the bot stops.
+    fn hurry(_is_on: bool) {}
+}
+
+/// Asks as another user than the bot, such as a broadcaster who has signed in with `twitch.sign_in`. Put it around what a
+/// broadcaster has to do in person:
+///
+/// ```blood
+/// provide { twitch.Helix.As(ctx.channel_id()) } { twitch.helix.get_polls(ctx.channel_id())? }
+/// ```
+pub layer Helix.As(user_id: str): Helix needs { Helix } {
+    fn execute(request: helix.Request) -> helix.Response fails { Error } {
+        Helix.execute(if request.host == .Api { helix.Request { user_id: user_id.clone(), ..request.clone() } } else { request.clone() })?
+    }
+    fn hurry(is_on: bool) { Helix.hurry(is_on) }
+}
+
+/// Uses the application's token wherever Twitch takes it.
+pub layer Helix.AsApp: Helix needs { Helix } {
+    fn execute(request: helix.Request) -> helix.Response fails { Error } {
+        Helix.execute(if request.token == .Either { helix.Request { token: .App, ..request.clone() } } else { request.clone() })?
+    }
+    fn hurry(is_on: bool) { Helix.hurry(is_on) }
+}
+
+/// Steers `Helix.Stub` in a test.
+pub shareable service HelixStub {
+    /// Answers this route from now on, such as `"GET /users"`. A status of 400 or more is an error.
+    fn reply(route: str, status: u16, body: str)
+    /// Every request so far, the oldest first.
+    fn requests() -> Vec<helix.Request>
+}
+
+/// Answers without a network and keeps the requests. A route without a `reply` gets a list with one empty object, which every
+/// type can be read from. A chat message gets the answer that it was sent.
+pub layer Helix.Stub: Helix, HelixStub {
+    let seen: std.sync.Mutex<StubState> = std.sync.Mutex.new(StubState {})
+    defer drop_stub(move seen)
+
+    fn execute(request: helix.Request) -> helix.Response fails { Error } {
+        let (status, body) = seen.with { mut state =>
+            state.requests.push(request.clone())
+            state.replies.lookup_str(request.route) ?? (200u16, usual_answer(request.route))
+        }
+        if status >= 400 { fail Error.Api(ApiError.from_body(status, request.route, std.bytes.of_str(body))) }
+        helix.Response { status, body: std.bytes.of_str(body) }
+    }
+    fn reply(route: str, status: u16, body: str) {
+        seen.with { mut state => state.replies.insert(route.clone(), (status, body.clone())) }
+    }
+    fn requests() -> Vec<helix.Request> { seen.with { mut state => state.requests.clone() } }
+}
+
+priv fn usual_answer(route: str) -> str {
+    if route == "POST /chat/messages" { r#"{"data":[{"message_id":"1","is_sent":true}]}"# } else { r#"{"data":[{}]}"# }
+}
+
+priv struct StubState { requests: Vec<helix.Request> = [], replies: Map<str, (u16, str)> = Map.new() }
+
+priv fn drop_stub(move seen: std.sync.Mutex<StubState>) { let _ = seen.into_inner() }

@@ -1,0 +1,119 @@
+namespace twitch.bot
+
+@derive(twitch.Commands)
+priv enum Chat {
+    /// Answers
+    Ping,
+    /// Rolls a die
+    Roll { sides: u64 = 6 },
+    /// Clears up
+    @twitch.Commands(role: .Moderator, aliases: "sweep")
+    Clean,
+    /// Says something now and then
+    @twitch.Commands(cooldown: 30)
+    Slow,
+    /// Fails
+    Break { how: str },
+    /// Can be done once a minute by each user
+    Mine,
+}
+
+priv fn on_update(update: twitch.Update<Chat>) needs { twitch.Chat } fails { twitch.Error } {
+    match update {
+        .Command { ctx, command } => match command {
+            .Ping => ctx.reply("Pong!")?,
+            .Roll { sides } => ctx.say("d$sides")?,
+            .Clean => ctx.delete()?,
+            .Slow => ctx.reply("slowly")?,
+            .Break { how } => if how == "politely" { fail .Refused { why: "Not now." } } else { fail .Invalid { detail: how.clone() } },
+            .Mine => {
+                ctx.cooldown("mine", 60)?
+                ctx.reply("yours")?
+            },
+        },
+        .Message(ctx) => if ctx.text.contains("hello") { ctx.reply("Hello ${ctx.user_name()}")? },
+        _ => {},
+    }
+}
+
+priv fn hear(event: twitch.Event) needs { twitch.Chat, twitch.Settings, std.Log } {
+    twitch.handle<Chat>(event.clone()) { update => try on_update(update) }
+}
+
+test "a command, a wrong one and a message are answered" {
+    provide { twitch.testing.Offline } {
+        for text in ["!ping", "!PING  ", "!roll 20", "!roll many", "!unknown", "! ping", "hello there", "!sweep"] { hear(twitch.testing.message(text)) }
+        std.sys.Clock.TestControl.advance(std.time.seconds(60))
+        assert twitch.testing.replies() == ["Pong!", "Pong!", "d20", "Usage: !roll [sides] (sides has to be a whole number from 0)", "Hello Alice"]
+        let first: view twitch.helix.Request = twitch.HelixStub.requests()[0]
+        assert first.json<twitch.helix.SendChatMessageRequest>()? == twitch.helix.SendChatMessageRequest { broadcaster_id: "1", sender_id: "999", message: "Pong!", reply_parent_message_id: .Some("m1") }
+    }
+}
+
+test "the bot leaves itself, other channels and those without the role alone" {
+    provide { twitch.testing.Offline } {
+        let own = twitch.testing.chat("!ping")
+        own.chatter_user_id = twitch.testing.BOT_ID
+        let foreign = twitch.testing.chat("!ping")
+        foreign.source_broadcaster_user_id = .Some("2")
+        for message in [own, foreign, twitch.testing.chat("!clean", .Vip)] { hear(.ChannelChatMessage(message.clone())) }
+        assert twitch.HelixStub.requests().is_empty()
+        hear(twitch.testing.message("!clean", .Moderator))
+        assert twitch.HelixStub.requests()[0].path == "/moderation/chat?broadcaster_id=1&moderator_id=999&message_id=m1"
+    }
+}
+
+test "a reply in a thread is read without the name before it" {
+    provide { twitch.testing.Offline } {
+        let message = twitch.testing.chat("@Bob !ping")
+        message.reply = .Some(twitch.events.Reply { parent_message_id: "m0" })
+        hear(.ChannelChatMessage(message))
+        assert twitch.testing.replies() == ["Pong!"]
+    }
+}
+
+test "a refusal is told, any other failure only logged" {
+    provide { twitch.testing.Offline } {
+        hear(twitch.testing.message("!break politely"))
+        hear(twitch.testing.message("!break badly"))
+        assert twitch.testing.replies() == ["Not now."]
+        assert std.sys.Stdio.CaptureControl.stderr_text()?.contains("the handler of the command break failed: badly")
+    }
+}
+
+test "a command rests for everybody, except for moderators, and a user's cooldown is their own" {
+    provide { twitch.testing.Offline } {
+        for role in [twitch.Role.Everyone, .Everyone, .Moderator] { hear(twitch.testing.message("!slow", role)) }
+        hear(twitch.testing.message("!mine"))
+        hear(twitch.testing.message("!mine"))
+        let bob = twitch.testing.chat("!mine")
+        bob.chatter_user_id = "8"
+        hear(.ChannelChatMessage(bob))
+        let said = twitch.testing.replies()
+        assert said.len() == 5 && said[1] == "slowly" && said[2] == "yours" && said[3].starts_with("Try again in ") && said[4] == "yours"
+    }
+}
+
+test "a message that Twitch drops is an error" {
+    provide { twitch.testing.Offline } {
+        twitch.HelixStub.reply("POST /chat/messages", 200, r#"{"data":[{"message_id":"","is_sent":false,"drop_reason":{"code":"msg_duplicate","message":"It's the same."}}]}"#)
+        assert (try twitch.say("1", "again")) == .Err(.Dropped { code: "msg_duplicate", message: "It's the same." })
+    }
+}
+
+test "long texts are split between words, and every part fits" {
+    let word = "wörter "
+    let parts = split_text(word.repeat(200))
+    assert parts.len() == 3 && std.text.join(parts, " ") == word.repeat(200).trim()
+    for part in parts {
+        let count: u64 = 0
+        for _ in part.chars() { count += 1 }
+        assert count <= MAX_CHARACTERS
+    }
+    assert split_text("é".repeat(1200)).len() == 3 && split_text(" \n ").is_empty() && split_text("a\nb") == ["a b"]
+}
+
+test "the list of commands shows only what somebody may use" {
+    assert twitch.list_commands<Chat>("!", .Everyone) == "!ping !roll !slow !break !mine"
+    assert twitch.list_commands<Chat>("?", .Moderator).contains("?clean")
+}

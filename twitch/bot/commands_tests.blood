@@ -1,0 +1,52 @@
+namespace twitch.bot
+
+@derive(twitch.Choice, std.Eq, std.Show)
+priv enum Side { Heads, OtherSide }
+
+@derive(twitch.Commands, std.Eq, std.Show)
+priv enum Sample {
+    /// Rolls a die
+    @twitch.Commands(aliases: "dice d", cooldown: 5)
+    Roll { sides: u64 = 6 },
+    /// Repeats
+    /// something
+    Say { times: i64, text: str },
+    /// Points at a channel
+    @twitch.Commands(name: "so", role: .Moderator)
+    Shoutout { who: twitch.Login, why: Option<str> },
+    /// Flips a coin
+    Flip { side: Side, twice: bool = false },
+    /// Does nothing
+    Idle,
+}
+
+priv fn read(name: str, text: str) -> Sample fails { twitch.CommandError } { Sample.read(Call.new(name, text))? }
+
+test "words become the fields of a command" {
+    assert read("roll", "")? == .Roll { sides: 6 } && read("roll", " 20 ")? == .Roll { sides: 20 }
+    assert read("say", "-2 hello  \"big\" world")? == .Say { times: -2, text: "hello  \"big\" world" }
+    assert read("say", "1 \"in quotes\"")? == .Say { times: 1, text: "in quotes" }
+    assert read("so", "@Alice_1")? == .Shoutout { who: twitch.Login { name: "alice_1" }, why: .None }
+    assert read("so", "alice she's great")? == .Shoutout { who: twitch.Login { name: "alice" }, why: .Some("she's great") }
+    assert read("flip", "other_side on")? == .Flip { side: .OtherSide, twice: true }
+    assert read("idle", "whatever")? == .Idle
+}
+
+test "what doesn't fit says why" {
+    assert (try read("roll", "many")) == .Err(.WrongArgument { name: "sides", expected: "a whole number from 0" })
+    assert (try read("say", "1")) == .Err(.MissingArgument { name: "text" })
+    assert (try read("flip", "tails")) == .Err(.WrongArgument { name: "side", expected: "one of heads, other_side" })
+    assert (try read("so", "not/a/name")).is_err() && (try read("so", "é")).is_err()
+    assert (try read("dance", "")) == .Err(.UnknownCommand { name: "dance" })
+}
+
+test "a definition has the names, the usage and the rules" {
+    let all = Sample.definitions()
+    assert [one.usage.clone() for one in all] == ["roll [sides]", "say <times> <text>", "so <who> [why]", "flip <side> [twice]", "idle"]
+    assert all[0].aliases == ["dice", "d"] && all[0].cooldown == 5 && all[1].description == "Repeats something" && all[2].role == .Moderator
+}
+
+test "a quote that nobody closes is text" {
+    assert read("say", "1 \"oops")? == .Say { times: 1, text: "\"oops" }
+    assert Call.new("x", "\"a b\" \"c").words.len() == 2
+}

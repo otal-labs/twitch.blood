@@ -1,0 +1,46 @@
+namespace twitch
+
+/// Why something with Twitch failed. It never holds a token or a secret.
+@derive(std.Eq, std.Show)
+pub enum Error {
+    /// Twitch refused the request.
+    Api(ApiError),
+    /// Twitch doesn't accept the token any more, and there is no way to get a new one: `whose` has to sign in again.
+    Unauthorized { whose: str },
+    /// Twitch kept answering 429, although the request waited each time for as long as it was told.
+    RateLimited { route: str },
+    /// Twitch took the chat message but doesn't show it, for example because AutoMod holds it.
+    Dropped { code: str, message: str },
+    /// No answer came, so for a change it's unknown whether Twitch made it.
+    Transport { detail: str },
+    /// The answer isn't what this version expects.
+    Decode { detail: str },
+    /// It can't work like this, so it wasn't sent.
+    Invalid { detail: str },
+    /// A command that says no, such as to somebody who isn't a moderator. `twitch.run` answers the user with `why`, so a
+    /// handler may fail with this too.
+    Refused { why: str },
+    /// The bot can't run, for example because it has no client ID.
+    CannotRun { detail: str },
+    /// The task that made the request was cancelled, or the bot stops.
+    Cancelled,
+}
+
+@derive(std.Eq, std.Show)
+pub struct ApiError {
+    pub status: u16,
+    /// Twitch's words, such as "Missing scope: moderator:read:followers". They change without notice, so don't compare them.
+    pub message: str = "",
+    /// The method and path.
+    pub route: str = "",
+}
+
+/// Reads the body of a response that isn't a success. It may be anything, such as a proxy's HTML page.
+pub fn ApiError.from_body(status: u16, route: str, body: [u8]) -> ApiError {
+    let error = ApiError { status, route: route.clone() }
+    let json = std.json.Value.parse_bytes(body) ?? .Null
+    for name in ["message", "error"] {
+        if error.message.is_empty() { if json.get_view(name) is .Some(text) { error.message = text.as_str() ?? "" } }
+    }
+    error
+}

@@ -1,0 +1,30 @@
+namespace twitch
+
+/// Signs a user in: `show` gets the link they have to open, and it returns once they have agreed. The bot can act for them
+/// from then on, also after a restart, see `Config.token_file` and `Helix.As`.
+pub fn sign_in(scopes: Vec<Scope>, is_bot: bool, show: (auth.DeviceCode) -> () from { show }) -> UserToken
+    needs { Helix, Accounts, Settings, std.sys.Clock } fails { Error } {
+    let code = auth.start_device_sign_in(scopes)?
+    show(code)
+    let ends = std.sys.Clock.now().saturating_add(std.num.max(code.expires_in, 0).to_u64().saturating_mul(1_000_000_000))
+    let pause_ms = std.num.clamp(code.interval, 1, 60).to_u64() * 1000
+    while std.sys.Clock.now() < ends {
+        if !pause(pause_ms) { fail .Cancelled }
+        if auth.poll_device_sign_in(code, scopes)? is .Some(tokens) { return auth.keep(tokens, is_bot)? }
+    }
+    fail .CannotRun { detail: "nobody opened the link in time" }
+}
+
+/// How long a sleep goes on after the bot was told to stop.
+priv const LONGEST_NAP_MS: u64 = 100
+
+/// Sleeps, unless the task is cancelled. False if it was.
+priv fn pause(ms: u64) -> bool needs { std.sys.Clock } {
+    let until = std.sys.Clock.now().saturating_add(ms.saturating_mul(1_000_000))
+    loop {
+        if std.tasks.scope_cancelled() { return false }
+        let now = std.sys.Clock.now()
+        if now >= until { return true }
+        std.sys.Clock.sleep(std.time.nanos(std.num.min(until - now, LONGEST_NAP_MS * 1_000_000)))
+    }
+}

@@ -1,0 +1,86 @@
+/// Copies the code of the README and the guides into `examples/from_docs_tests.blood`, where `blood check` and
+/// `blood test` find what doesn't work. Most of it is a part of something, so it gets what it leaves out around it.
+namespace docs
+
+priv const OUT: str = "examples/from_docs_tests.blood"
+
+/// What the guides' code may use without showing it.
+priv const COMMAND: str = r#"
+@derive(twitch.Commands)
+enum Command {
+    /// Rolls a die
+    Roll { sides: u64 = 6 },
+}
+
+fn on_update(update: twitch.Update<Command>) needs { twitch.Chat, std.sys.Clock } fails { twitch.Error } {
+    if update is .Command { ctx, command: .Roll { sides } } { ctx.reply("You rolled ${std.sys.Clock.now() % sides + 1}.")? }
+}
+"#
+
+priv const HANDLER: str = r#"
+fn handler(update: twitch.Update<Command>, ctx: twitch.Context)
+    needs { twitch.Chat, twitch.HelixStub, twitch.Settings, twitch.irc.Host, std.Log, std.sys.Clock, std.sys.Stdio }
+    fails { twitch.Error } {
+"#
+
+priv fn main_around(code: str) -> str { "pub fn main() needs { std.sys.Env } fails { twitch.Error } {\n$code}\n" }
+
+/// A whole program around `code`, or `.None` for a part of a package.blood.
+priv fn complete(code: str) -> Option<str> {
+    if code.starts_with("Package {") || code.starts_with("Dep {") { return .None }
+    let around = ""
+    if code.starts_with("namespace ") {
+        // Every piece gets a namespace of its own, so names can't start with the one it shows.
+        around.push(code[code.find("\n") ?? 0..].clone())
+        return .Some(around)
+    }
+    if !code.contains("enum Command") { around.push(COMMAND) }
+    if code.starts_with("@") || code.starts_with("fn ") || code.starts_with("test ") {
+        around.push("\n$code")
+    } else if code.starts_with("provide {") && code.contains("twitch.Live") {
+        around.push("\n${main_around(code)}")
+    } else if code.starts_with(".") {
+        around.push("${HANDLER}match update {\n${code}_ => {},\n}\n}\n")
+    } else if code.ends_with(",\n") {
+        // A field of the bot's settings.
+        around.push("${HANDLER}let config = twitch.Config {\n${code}..settings()\n}\n}\nfn settings() -> twitch.Config { twitch.Config { client_id: \"acme\" } }\n")
+    } else {
+        // The last line may have a value, which the handler doesn't return.
+        around.push("$HANDLER$code()\n}\n")
+    }
+    .Some(around)
+}
+
+/// The Blood code in a Markdown file, with the line each piece starts on.
+priv fn blocks(markdown: str) -> Vec<(u64, str)> {
+    let found: Vec<(u64, str)> = []
+    let open: Option<(u64, str)> = .None
+    let number: u64 = 0
+    for line in markdown.lines() {
+        number += 1
+        if std.mem.take(mut open) is .Some(block) {
+            if line == "```" { found.push(block) } else { open = .Some((block.0, "${block.1}$line\n")) }
+        } else if line == "```blood" { open = .Some((number + 1, "")) }
+    }
+    found
+}
+
+priv fn collect() needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let files: Vec<str> = ["README.md"]
+    for entry in std.sys.Fs.list("docs")? { files.push("docs/${entry.name}") }
+    files.sort()
+    let out = "// Written by tools/docs from the guides. Don't edit.\n"
+    let count: u64 = 0
+    for file in files {
+        for block in blocks(std.sys.Fs.read_text(file)?) {
+            if complete(block.1) is .Some(program) {
+                count += 1
+                out.push("\n// $file, line ${block.0}\nnamespace examples.from_docs.block_$count\n$program")
+            }
+        }
+    }
+    std.sys.write_text(OUT, out)?
+    std.sys.Stdio.eprintln("$count pieces of code are in $OUT")
+}
+
+pub fn main() fails { std.sys.IoError, std.Malformed } { provide { std.sys.Host } { collect()? } }

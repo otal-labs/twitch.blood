@@ -1,0 +1,143 @@
+namespace twitch.eventsub
+
+/// Twitch's end of one connection.
+priv struct Peer { sock: http.Socket, rx: std.bytes.Bytes }
+
+priv const PEER_TIMEOUT_NS: u64 = 10_000_000_000
+
+/// Takes the next connection and says hello.
+priv fn greet(listener: std.os.Fd, session_id: str, keepalive: u64 = 10) -> Peer
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, tls.Error, std.io.TooLong, std.Malformed } {
+    let peer = Peer { sock: http.Socket.from_fd(std.sys.Net.accept(listener)?)?, rx: std.bytes.Bytes.new() }
+    errdefer peer.leave()
+    let deadline = std.sys.Clock.now() + PEER_TIMEOUT_NS
+    let key = ""
+    while peer.sock.read_line_str(4096, deadline)? is .Some(line) && line != "" {
+        if line.starts_with("Sec-WebSocket-Key: ") { key = line[19..].clone() }
+    }
+    let answer = std.bytes.Bytes.new()
+    answer.push_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${http.websocket_accept_key(key)}\r\n\r\n")
+    // In one packet, as happens on a busy network: the client reads its welcome along with the end of the handshake.
+    let hello = wire("session_welcome", "w$session_id", "{\"session\":{\"id\":\"$session_id\",\"keepalive_timeout_seconds\":$keepalive}}")
+    http.ws_encode_frame_into(mut answer, true, http.WS_OPCODE_TEXT, std.bytes.of_str(hello), .None)
+    peer.sock.write_all(answer, deadline)?
+    peer
+}
+
+priv fn wire(kind: str, id: str, payload: str) -> str { "{\"metadata\":{\"message_id\":\"$id\",\"message_type\":\"$kind\"},\"payload\":$payload}" }
+
+priv fn online(id: str) -> str { wire("notification", id, "{\"subscription\":{\"type\":\"stream.online\",\"version\":\"1\"},\"event\":{\"id\":\"$id\"}}") }
+
+priv fn Peer.say(mut p: Peer, text: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, tls.Error } {
+    let frame = std.bytes.Bytes.new()
+    http.ws_encode_frame_into(mut frame, true, http.WS_OPCODE_TEXT, std.bytes.of_str(text), .None)
+    p.sock.write_all(frame, std.sys.Clock.now() + PEER_TIMEOUT_NS)?
+}
+
+priv fn Peer.ping(mut p: Peer) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, tls.Error } {
+    let frame = std.bytes.Bytes.new()
+    http.ws_encode_frame_into(mut frame, true, http.WS_OPCODE_PING, std.bytes.of_str("hey"), .None)
+    p.sock.write_all(frame, std.sys.Clock.now() + PEER_TIMEOUT_NS)?
+}
+
+/// The next thing the bot sends: "pong", "close CODE" or "gone". It mustn't send anything else.
+priv fn Peer.hear(mut p: Peer) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, tls.Error } {
+    loop {
+        match http.ws_decode_frame(p.rx, 65_536) {
+            .Frame { frame, consumed } => {
+                p.rx.consume(consumed)
+                if frame.opcode == http.WS_OPCODE_CLOSE { return "close ${frame.payload[0].to_u64() * 256 + frame.payload[1].to_u64()}" }
+                return if frame.opcode == http.WS_OPCODE_PONG { "pong" } else { "a message" }
+            },
+            .Incomplete => if p.sock.read(mut p.rx, 65_536, std.sys.Clock.now() + PEER_TIMEOUT_NS)? == 0 { return "gone" },
+            _ => return "a broken frame",
+        }
+    }
+}
+
+priv fn Peer.leave(move p: Peer) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let Peer { sock, .. } = move p
+    sock.close_before(0)
+}
+
+/// Asks the bot to move, goes on sending over the old connection, and drops the new one.
+priv fn play_move(listener: std.os.Fd, port: u16) -> Vec<str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, tls.Error, std.io.TooLong, std.Malformed } {
+    let heard: Vec<str> = []
+    let first = greet(listener, "one")?
+    defer first.leave()
+    first.say(online("a"))?
+    first.ping()?
+    heard.push(first.hear()?)
+    first.say(wire("session_reconnect", "r", "{\"session\":{\"id\":\"one\",\"reconnect_url\":\"ws://127.0.0.1:$port/moved\"}}"))?
+    first.say(online("b"))?
+    // The first try to move there fails, and the bot has to try again.
+    std.sys.Net.close_quiet(std.sys.Net.accept(listener)?)
+    let second = greet(listener, "two")?
+    defer second.leave()
+    heard.push(first.hear()?)
+    // Twitch may send one again over the new connection.
+    second.say(online("b"))?
+    second.say(online("c"))?
+    second.ping()?
+    heard.push(second.hear()?)
+    heard
+}
+
+/// Waits for the bot to come back.
+priv fn play_return(listener: std.os.Fd) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, tls.Error, std.io.TooLong, std.Malformed } {
+    let third = greet(listener, "three")?
+    defer third.leave()
+    third.say(online("d"))?
+    third.hear()?
+}
+
+priv fn play(listener: std.os.Fd, port: u16) -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    try {
+        let heard = play_move(listener, port)?
+        heard.push(play_return(listener)?)
+        heard
+    } catch {
+        std.sys.IoError { path, kind } => ["the server: $path $kind"],
+        std.Malformed { .. } | std.io.TooLong { .. } => ["the server: a bad request"],
+        tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } => ["the server: TLS"],
+    }
+}
+
+priv shareable service Recorded { fn all() -> Vec<str> }
+
+priv layer Recorder(expect: u64): Inbox, Recorded {
+    let seen: std.sync.Mutex<Vec<str>> = no_words()
+    defer drop_words(move seen)
+
+    fn welcome(shard: u64, session_id: str) { seen.with { mut s => s.push("welcome $shard $session_id") } }
+    fn push(news: News) -> bool {
+        if news is .Event { event: .StreamOnline(event), .. } { seen.with { mut s => s.push(event.id.clone()) } }
+        true
+    }
+    fn is_stopping() -> bool { seen.with { mut s => s.len() >= expect } }
+    fn all() -> Vec<str> { seen.with { mut s => s.clone() } }
+}
+
+priv fn no_words() -> std.sync.Mutex<Vec<str>> { std.sync.Mutex.new(Vec.new<str>()) }
+priv fn drop_words(move seen: std.sync.Mutex<Vec<str>>) { let _ = seen.into_inner() }
+
+@timeout(ms: 30000)
+test "a listener moves without losing or doubling an event, and comes back after a lost connection" {
+    provide {
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.Log.Null,
+        std.tasks.Tasks = std.tasks.PoolTasks, Recorder(6),
+    } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let heard = scope {
+            let server = fork { play(listener, port) }
+            listen(0, "ws://127.0.0.1:$port", true)
+            server.join_ok()
+        }
+        // The move brought no second welcome, "b" came once, and a lost connection needs its topics again.
+        assert Recorded.all() == ["welcome 0 one", "a", "b", "c", "welcome 0 three", "d"]
+        assert heard == ["pong", "close 1000", "pong", "close 1000"]
+    }
+}

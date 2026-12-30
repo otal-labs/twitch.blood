@@ -1,0 +1,68 @@
+namespace twitch.bot
+
+/// What waits for a handler.
+pub enum Incoming { News(twitch.eventsub.News), Timer(str) }
+
+/// A connection that needs its topics.
+pub struct Welcome { pub shard: u64, pub session_id: str }
+
+/// What `twitch.run` needs from the layer that holds the state. Only `run` calls it.
+pub shareable service Queue {
+    /// False if there is no room, or the bot stops.
+    fn add(move update: Incoming) -> bool
+    /// Waits for the next update. `.None` once the bot stops and there are none left, or `DRAIN_NS` after that.
+    fn next() -> Option<Incoming>
+    fn next_welcome() -> Option<Welcome>
+    fn stop()
+    /// Stops the bot, because it can't go on.
+    fn give_up(error: twitch.Error)
+    fn reason() -> Option<twitch.Error>
+}
+
+pub fn open_updates() -> std.sync.Channel<Incoming> needs { twitch.Settings } { std.sync.Channel.new(std.num.max(twitch.Settings.read().queued_events, 1)) }
+
+pub fn drop_updates(move updates: std.sync.Channel<Incoming>) { updates.release() }
+pub fn open_welcomes() -> std.sync.Channel<Welcome> { std.sync.Channel.unbounded() }
+pub fn drop_welcomes(move welcomes: std.sync.Channel<Welcome>) { welcomes.release() }
+
+pub fn add_update(updates: std.sync.Channel<Incoming>, move update: Incoming) -> bool needs { std.Log } {
+    match updates.try_send(move update) {
+        .Ok(_) => true,
+        .Err(.Full { .. }) => {
+            std.Log.warn("an event was dropped, because all handlers are busy and the queue is full")
+            false
+        },
+        .Err(.Closed { .. }) => false,
+    }
+}
+
+/// How long a bot that stops goes on with what it has already taken.
+priv const DRAIN_NS: u64 = 5_000_000_000
+
+pub fn next_update(updates: std.sync.Channel<Incoming>, stopped_at: std.sync.Atomic<u64>) -> Option<Incoming> needs { std.Log, std.sys.Clock } {
+    let at = stopped_at.load(.Acquire)
+    if at > 0 && std.sys.Clock.now() - at > DRAIN_NS {
+        let left: Vec<Incoming> = []
+        let count = updates.drain(mut left)
+        if count > 0 { std.Log.warn("$count events were dropped, because the bot stops") }
+        return .None
+    }
+    // Once it's closed, this still brings what is in it.
+    try updates.recv()
+}
+pub fn next_of(welcomes: std.sync.Channel<Welcome>) -> Option<Welcome> { try welcomes.recv() }
+
+pub fn no_failure() -> std.sync.Mutex<Option<twitch.Error>> { std.sync.Mutex.new(Option<twitch.Error>.None) }
+pub fn drop_failure(move failure: std.sync.Mutex<Option<twitch.Error>>) { let _ = failure.into_inner() }
+pub fn new_pace() -> std.sync.Mutex<Pace> needs { twitch.Settings } { std.sync.Mutex.new(Pace.new(twitch.Settings.read().chat_limit)) }
+pub fn drop_pace(move pace: std.sync.Mutex<Pace>) { let _ = pace.into_inner() }
+
+pub fn nap_until(is_over: std.sync.Atomic<bool>, ms: u64) -> bool needs { std.sys.Clock } {
+    let until = std.sys.Clock.now().saturating_add(ms.saturating_mul(1_000_000))
+    loop {
+        if is_over.load(.Acquire) || std.tasks.scope_cancelled() { return false }
+        let now = std.sys.Clock.now()
+        if now >= until { return true }
+        std.sys.Clock.sleep(std.time.nanos(std.num.min(until - now, 100_000_000)))
+    }
+}

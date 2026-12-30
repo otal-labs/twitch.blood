@@ -1,0 +1,35 @@
+namespace twitch
+
+/// A moment, in nanoseconds since the Unix epoch. Twitch sends it as RFC 3339 text, and `""` or nothing where there is no
+/// moment to tell, such as the end of a permanent ban. `is_set` tells these apart.
+@derive(std.Copy, std.Default, std.Eq, std.Ord, std.Hash)
+pub struct Timestamp { pub unix_ns: i64 = 0 }
+
+pub fn Timestamp.is_set(t: Timestamp) -> bool { t.unix_ns != 0 }
+
+/// The nearest moment there is, for one before the year 1677 or after 2262.
+pub fn Timestamp.from_unix_ms(unix_ms: i64) -> Timestamp { Timestamp { unix_ns: unix_ms.saturating_mul(1_000_000) } }
+
+pub fn Timestamp.unix_ms(t: Timestamp) -> i64 { t.unix_ns / 1_000_000 }
+
+impl std.Show for Timestamp {
+    fn show(x: Self, mut out: str) { out.push(std.time.format_rfc3339(std.time.Timestamp { ns: x.unix_ns })) }
+}
+
+impl std.Json for Timestamp {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) { std.json.put_str(mut out, mut at, if x.is_set() { "$x" } else { "" }) }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let start = std.json.skip_ws(bytes, at)
+        let sent: Option<str> = std.Json.from_json_at(bytes, mut at, depth)?
+        let .Some(text) = sent else { return Timestamp {} }
+        if text.is_empty() { return Timestamp {} }
+        let read = std.time.parse_rfc3339(text) catch {
+            std.Malformed { .. } => fail std.json.Bad { at: start, field: .None, expected: "a timestamp", found: .Str },
+        }
+        Timestamp { unix_ns: read.ns }
+    }
+    fn absent() -> Self fails { std.json.Bad } { Timestamp {} }
+}

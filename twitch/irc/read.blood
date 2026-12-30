@@ -1,0 +1,127 @@
+namespace twitch.irc
+
+/// Twitch's chat servers take no newer encryption than TLS 1.2, which Blood doesn't have. So this uses the port without any, where
+/// nothing secret may go: it reads without an account, and it can't write.
+priv const HOST: str = "irc.chat.twitch.tv"
+priv const PORT: u16 = 6667
+
+/// Twitch lets somebody join so many channels in ten seconds.
+priv const JOINS: u64 = 20
+priv const JOIN_PAUSE_NS: u64 = 11_000_000_000
+/// Twitch asks about every five minutes whether somebody is still there.
+priv const QUIET_NS: u64 = 330_000_000_000
+priv const SEND_NS: u64 = 10_000_000_000
+/// 4096 bytes of tags and 512 of message by the standard, and room for more.
+priv const MAX_LINE_BYTES: u64 = 65_536
+
+/// What reading needs from the system.
+pub bundle Host = { std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup }
+
+pub struct Options {
+    /// Another server, for tests.
+    pub host: str = HOST,
+    pub port: u16 = PORT,
+}
+
+/// Reads the chat of `channels`, given their names, and calls `on_message` for every line that isn't about the connection itself,
+/// until it returns false or the task is cancelled. It connects again by itself. Messages that come meanwhile are lost.
+///
+/// It needs no account and no permission, but the connection isn't encrypted, so somebody on the way could change what arrives.
+/// Don't let anything important depend on it.
+///
+/// ```blood
+/// twitch.irc.read_chat(["acme"]) { m =>
+///     if m.command == "PRIVMSG" { std.sys.Stdio.eprintln("${m.user}: ${m.text()}") }
+///     true
+/// }?
+/// ```
+pub fn read_chat(channels: Vec<str>, options: Options = Options {}, on_message: (Message) -> bool from { on_message }) needs { Host, std.Log } fails { twitch.Error } {
+    let names: Vec<str> = []
+    for channel in channels {
+        let .Some(login) = twitch.Login.from_text(channel.replace("#", "").trim()) else { fail .Invalid { detail: "`$channel` isn't the name of a channel" } }
+        names.push("#${login.name}")
+    }
+    if names.is_empty() { fail .Invalid { detail: "there are no channels to read" } }
+    let failures: u64 = 0
+    while !std.tasks.scope_cancelled() {
+        let began = std.sys.Clock.now()
+        if !read_once(names, options, on_message) { return }
+        failures = if std.sys.Clock.now() - began > 60_000_000_000 { 0 } else { failures + 1 }
+        let until = std.sys.Clock.now() + (500_000_000u64 << std.num.min(failures, 7))
+        while !std.tasks.scope_cancelled() && std.sys.Clock.now() < until { std.sys.Clock.sleep(std.time.millis(50)) }
+    }
+}
+
+/// Reads over one connection until it ends. False once `on_message` has enough.
+priv fn read_once(names: Vec<str>, options: Options, on_message: (Message) -> bool from { on_message }) -> bool needs { Host, std.Log } {
+    let socket = dial(options) catch {
+        std.sys.IoError { kind, .. } => {
+            std.Log.warn("the chat server can't be reached: $kind")
+            return true
+        },
+    }
+    let goes_on = converse(mut socket, names, on_message) catch {
+        std.sys.IoError { kind, .. } => {
+            if !std.tasks.scope_cancelled() { std.Log.warn("the chat connection ended: $kind") }
+            true
+        },
+        // A line without an end. There is no TLS here to fail.
+        _ => {
+            std.Log.warn("the chat server sent something that isn't IRC")
+            true
+        },
+    }
+    socket.close_before(0)
+    goes_on
+}
+
+priv fn dial(options: Options) -> http.Socket needs { Host } fails { std.sys.IoError } {
+    let last = std.sys.io_of(std.os.EHOSTUNREACH, options.host)
+    for text in http.HostLookup.resolve(options.host) catch { _ => fail last } {
+        let .Ok(address) = (try std.sys.SocketAddr.parse_ip(text, options.port)) else { continue }
+        match (try std.sys.Net.connect(address, .Some(std.os.Timespec { sec: 10, nsec: 0 }))) {
+            .Ok(fd) => return http.Socket.from_fd(move fd)?,
+            .Err(e) => last = e,
+        }
+    }
+    fail last
+}
+
+priv fn send_line(mut socket: http.Socket, line: str) needs { Host } fails { std.sys.IoError, tls.Error } {
+    socket.write_all(std.bytes.of_str("$line\r\n"), std.sys.Clock.now() + SEND_NS)?
+}
+
+priv fn converse(mut socket: http.Socket, names: Vec<str>, on_message: (Message) -> bool from { on_message }) -> bool
+    needs { Host, std.Log } fails { std.sys.IoError, tls.Error, std.io.TooLong } {
+    // Twitch lets every name of this form read. It has done so for years, but no page of its says it.
+    send_line(mut socket, "CAP REQ :twitch.tv/tags twitch.tv/commands\r\nPASS nobody\r\nNICK justinfan12345")?
+    let joined: u64 = 0
+    let next_join = std.sys.Clock.now()
+    let last_heard = std.sys.Clock.now()
+    loop {
+        let now = std.sys.Clock.now()
+        if joined < names.len() && now >= next_join {
+            let end = std.num.min(joined + JOINS, names.len())
+            send_line(mut socket, "JOIN ${std.text.join(names.slice(joined, end), ",")}")?
+            joined = end
+            next_join = now + JOIN_PAUSE_NS
+        }
+        let quiet_at = last_heard + QUIET_NS
+        let deadline = if joined < names.len() { std.num.min(quiet_at, next_join) } else { quiet_at }
+        let read = socket.read_line(MAX_LINE_BYTES, deadline) catch {
+            // It's only time to join more channels.
+            std.sys.IoError { path, kind } if kind is .TimedOut && deadline < quiet_at => continue,
+            _ => ?,
+        }
+        let .Some(bytes) = read else { return true }
+        last_heard = std.sys.Clock.now()
+        let .Some(message) = parse(std.text.from_utf8_lossy(bytes)) else { continue }
+        match message.command {
+            "PING" => send_line(mut socket, "PONG :${if message.params.is_empty() { "" } else { message.params[0].clone() }}")?,
+            "RECONNECT" => return true,
+            "CAP" | "PONG" | "JOIN" | "001" | "002" | "003" | "004" | "353" | "366" | "372" | "375" | "376" => {},
+            "NOTICE" if message.channel().is_empty() => std.Log.warn("Twitch's chat says: ${message.text()}"),
+            _ => if !on_message(message) { return false },
+        }
+    }
+}

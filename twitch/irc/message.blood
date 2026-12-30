@@ -1,0 +1,90 @@
+/// Twitch's older way to read chat: <https://dev.twitch.tv/docs/chat/irc>. It's the only one that needs no sign-in and no
+/// permission of the channel. For everything else, use `twitch.run`.
+namespace twitch.irc
+
+/// One line from the server.
+@derive(std.Eq, std.Show)
+pub struct Message {
+    pub tags: Map<str, str>,
+    /// Who it's from, in lowercase. Empty if it's from the server.
+    pub user: str = "",
+    /// Such as `PRIVMSG` for a chat message, `USERNOTICE` for a subscription or raid, or a number.
+    pub command: str = "",
+    pub params: Vec<str>,
+}
+
+/// A tag's value, or `""`. The names are at <https://dev.twitch.tv/docs/chat/irc#irc-tag-reference>, such as `display-name`.
+pub fn Message.tag(m: Message, name: str) -> str { m.tags.lookup_str(name) ?? "" }
+
+/// The channel's name without the `#`, or `""`.
+pub fn Message.channel(m: Message) -> str {
+    for param in m.params { if param.starts_with("#") { return param[1..].clone() } }
+    ""
+}
+
+/// What was written.
+pub fn Message.text(m: Message) -> str {
+    if m.params.len() < 2 { return "" }
+    let text = m.params[m.params.len() - 1].clone()
+    // What `/me` writes comes in an envelope of its own.
+    if text.starts_with("\u{1}ACTION ") { text[8..].clone().replace("\u{1}", "") } else { text }
+}
+
+/// Whether it was written with `/me`.
+pub fn Message.is_action(m: Message) -> bool { m.params.len() > 1 && m.params[m.params.len() - 1].starts_with("\u{1}ACTION ") }
+
+/// Reads one line, without its line break. `.None` if there is no command in it.
+pub fn parse(line: str) -> Option<Message> {
+    let m = Message { tags: Map.new(), params: [] }
+    let rest = line.clone()
+    if rest.starts_with("@") {
+        let (tags, after) = cut(rest[1..].clone(), " ")
+        for pair in tags.split(";") {
+            let (name, value) = cut(pair, "=")
+            if !name.is_empty() { m.tags.insert(name, unescaped(value)) }
+        }
+        rest = after
+    }
+    if rest.starts_with(":") {
+        let (source, after) = cut(rest[1..].clone(), " ")
+        let (user, host) = cut(source, "!")
+        if !host.is_empty() { m.user = user }
+        rest = after
+    }
+    while !rest.is_empty() {
+        if !m.command.is_empty() && rest.starts_with(":") {
+            m.params.push(rest[1..].clone())
+            break
+        }
+        let (word, after) = cut(rest, " ")
+        if m.command.is_empty() { m.command = word } else if !word.is_empty() { m.params.push(word) }
+        rest = after
+    }
+    if m.command.is_empty() { .None } else { .Some(m) }
+}
+
+/// What stands before and after the first `mark`.
+priv fn cut(text: str, mark: str) -> (str, str) {
+    let at = text.find(mark) ?? text.len()
+    if at == text.len() { (text.clone(), "") } else { (text[..at].clone(), text[at + mark.len()..].clone()) }
+}
+
+/// Undoes what IRCv3 does to letters that would end a tag.
+priv fn unescaped(value: str) -> str {
+    if !value.contains("\\") { return value.clone() }
+    let out = ""
+    let from: u64 = 0
+    let at: u64 = 0
+    while at < value.len() {
+        if value.byte(at) != '\\' { at += 1; continue }
+        out.push(value[from..at])
+        if at + 1 >= value.len() { return out }
+        // A letter without a meaning stands for itself.
+        let known = match value.byte(at + 1) { ':' => ";", 's' => " ", '\\' => "\\", 'r' => "\r", 'n' => "\n", _ => "" }
+        out.push(known)
+        from = if known.is_empty() { at + 1 } else { at + 2 }
+        at += 2
+    }
+    out.push(value[std.num.min(from, value.len())..])
+    out
+}

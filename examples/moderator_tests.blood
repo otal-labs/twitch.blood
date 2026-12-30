@@ -1,0 +1,22 @@
+namespace examples.moderator
+
+test "a link is removed, unless somebody with a role posts it" {
+    provide { twitch.testing.Offline } {
+        for role in [twitch.Role.Everyone, .Vip] {
+            twitch.handle<Command>(twitch.testing.message("look: http://example.com", role)) { update => try on_update(update) }
+        }
+        assert [request.route.clone() for request in twitch.HelixStub.requests()] == ["DELETE /moderation/chat", "POST /chat/messages"]
+        assert twitch.testing.replies() == ["Please ask before you post a link."]
+    }
+}
+
+test "a moderator can time somebody out" {
+    provide { twitch.testing.Offline } {
+        twitch.HelixStub.reply("GET /users", 200, r#"{"data":[{"id":"8","login":"bob","display_name":"Bob"}]}"#)
+        twitch.handle<Command>(twitch.testing.message("!timeout @Bob 60 too loud", .Moderator)) { update => try on_update(update) }
+        assert twitch.testing.replies() == ["Bob can write again in 60 seconds."]
+        let sent = twitch.HelixStub.requests()[1].clone()
+        assert sent.path == "/moderation/bans?broadcaster_id=1&moderator_id=999"
+        assert sent.body == .Json(r#"{"data":{"user_id":"8","duration":60,"reason":"too loud"}}"#)
+    }
+}

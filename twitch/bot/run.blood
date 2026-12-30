@@ -1,0 +1,24 @@
+namespace twitch
+
+/// Runs the bot until SIGINT or SIGTERM: signs it in, subscribes to chat and to the events of `Config`, and calls `handler` for
+/// everything that happens. If nobody has signed in for the bot yet, the log shows the link to do it with.
+///
+/// It connects again by itself, gets new tokens in time and checks them once an hour, as Twitch demands. When it stops, it lets
+/// the running handlers finish, but nobody waits for a rate limit any more.
+///
+/// Handlers run at the same time, up to `Config.handlers` of them, so a slow one holds up nobody. Two messages of one channel may
+/// therefore be handled at once.
+pub fn run<C: Commands>(handler: (Update<C>) -> Result<(), Error> from { handler })
+    needs { Helix, Accounts, Settings, Bot, bot.Queue, eventsub.Inbox, ws.Host, std.Log, std.sys.Signals, std.tasks.Tasks } fails { Error } {
+    provide { bot.Source.WebSocket } { bot.conduct<C>(handler)? }
+}
+
+/// Runs a bot that Twitch reaches over HTTPS, with the same `handler` as `run` and the transport `.Webhook`. Provide
+/// `eventsub.Endpoint` for it.
+///
+/// It listens on `port` of this machine's own address and takes `POST /eventsub`. Put a proxy or tunnel with HTTPS in front, and
+/// give its address to `Transport.Webhook`, as in "https://example.com/eventsub".
+pub fn serve<C: Commands>(port: u16, handler: (Update<C>) -> Result<(), Error> from { handler })
+    needs { Helix, Accounts, Settings, Bot, bot.Queue, eventsub.Inbox, http.App, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.tasks.Tasks } fails { Error } {
+    provide { bot.Source.Http(port) } { bot.conduct<C>(handler)? }
+}

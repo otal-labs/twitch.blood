@@ -1,0 +1,57 @@
+/// Twitch's events, however they come: <https://dev.twitch.tv/docs/eventsub>
+namespace twitch.eventsub
+
+/// Something that Twitch told the bot.
+@derive(std.Eq, std.Show)
+pub enum News {
+    Event { subscription: twitch.helix.Subscription, event: twitch.Event },
+    /// Twitch has ended a subscription. Its `status` says why.
+    Revoked(twitch.helix.Subscription),
+}
+
+@derive(std.Json, std.Default)
+priv struct Metadata { message_id: str = "", message_type: str = "" }
+
+@derive(std.Json, std.Default)
+priv struct SessionInfo { id: str = "", keepalive_timeout_seconds: Option<i64>, reconnect_url: Option<str> }
+
+/// The `payload` over a WebSocket, and the whole body over HTTP.
+@derive(std.Json, std.Default)
+priv struct Payload {
+    session: Option<SessionInfo>,
+    subscription: Option<twitch.helix.Subscription>,
+    event: Option<twitch.RawJson>,
+    /// Only for drops, of which one message has several.
+    events: Option<twitch.RawJson>,
+    challenge: str = "",
+}
+
+@derive(std.Json, std.Default)
+priv struct Message { @std.Json(default: true) metadata: Metadata, @std.Json(default: true) payload: Payload }
+
+priv fn event_of(payload: Payload) -> Option<News> {
+    let .Some(subscription) = payload.subscription else { return .None }
+    let json = if payload.event is .Some(event) { event.text.clone() } else if payload.events is .Some(events) { "{\"events\":${events.text}}" } else { return .None }
+    let .Ok(event) = (try twitch.Event.decode(subscription.type, subscription.version, json)) else { return .None }
+    .Some(.Event { subscription: subscription.clone(), event })
+}
+
+/// The IDs of the last messages. Twitch may send one twice.
+pub struct Seen { priv ids: Set<str> = Set.new(), priv order: Vec<str> = [], priv oldest: u64 = 0 }
+
+priv const REMEMBERED: u64 = 2048
+
+/// So that the message counts as new when it comes again.
+pub fn Seen.forget(mut s: Seen, id: str) { let _ = s.ids.remove(id) }
+
+/// Whether this is the first time.
+pub fn Seen.is_new(mut s: Seen, id: str) -> bool {
+    if s.ids.contains(id) { return false }
+    if s.order.len() < REMEMBERED { s.order.push(id.clone()) } else {
+        let _ = s.ids.remove(s.order[s.oldest])
+        s.order[s.oldest] = id.clone()
+        s.oldest = (s.oldest + 1) % REMEMBERED
+    }
+    let _ = s.ids.insert(id.clone())
+    true
+}

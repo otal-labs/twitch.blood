@@ -1,0 +1,141 @@
+namespace twitch.bot
+
+@derive(twitch.Commands)
+priv enum RunCommand {
+    /// Waits for `Go`
+    Stuck,
+    /// Lets `Stuck` go on
+    Go,
+}
+
+/// Opens a connection, sends `script`, and ends once the bot has written `expect` messages, or after ten seconds.
+priv layer Scripted(move script: Vec<twitch.Event>, expect: u64): Source needs { twitch.HelixStub, twitch.eventsub.Inbox, std.sys.Clock } {
+    fn threads() -> u64 { 1 }
+    fn listen(signals: std.sys.SignalWatcher) fails { twitch.Error } { play(script, expect) }
+}
+
+priv fn play(script: Vec<twitch.Event>, expect: u64) needs { twitch.HelixStub, twitch.eventsub.Inbox, std.sys.Clock } {
+    twitch.eventsub.Inbox.welcome(0, "abc")
+    for event in script { let _ = twitch.eventsub.Inbox.push(.Event { subscription: std.Default.default(), event: event.clone() }) }
+    for _ in 0..2000 {
+        let is_subscribed = twitch.HelixStub.requests().any({ request => request.route == "POST /eventsub/subscriptions" })
+        if is_subscribed && twitch.testing.replies().len() >= expect || twitch.eventsub.Inbox.is_stopping() { return }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+}
+
+priv fn on_run_update(update: twitch.Update<RunCommand>, go: std.sync.WaitFlag) needs { twitch.Chat } fails { twitch.Error } {
+    let .Command { ctx, command } = update else { return }
+    match command {
+        .Stuck => {
+            let _ = go.wait_timeout(10_000_000_000)
+            ctx.reply("unstuck")?
+        },
+        .Go => {
+            twitch.say("2", "go")?
+            go.notify_all()
+        },
+    }
+}
+
+/// `Accounts.Stub` with the scopes that a bot for chat asks for.
+priv layer SignedIn: twitch.Accounts {
+    fn bot() -> Option<twitch.UserToken> { .Some(twitch.UserToken { user_id: "999", login: "acmebot", scopes: [.UserReadChat, .UserWriteChat], access_token: twitch.Secret.new("made-up"), refresh_token: twitch.Secret.new("") }) }
+    fn all() -> Vec<twitch.UserToken> { [] }
+    fn add(token: twitch.UserToken, is_bot: bool) fails { twitch.Error } {}
+    fn check() -> Vec<twitch.UserToken> fails { twitch.Error } { [] }
+}
+
+priv fn run_config() -> twitch.Config { twitch.Config { client_id: "acme", channels: ["#Acme"], events: [.StreamOnline], handlers: 2, chat_limit: .Moderator } }
+
+@timeout(ms: 30000)
+test "a bot subscribes to its channel, and a stuck handler blocks no other" {
+    let go = std.sync.WaitFlag.new()
+    provide { std.sys.Host, std.tasks.PoolTasks, twitch.Helix.Stub, SignedIn, twitch.Settings.Of(run_config()), twitch.Bot.Live, twitch.LogToStderr } {
+        twitch.HelixStub.reply("GET /users", 200, r#"{"data":[{"id":"1","login":"acme"}]}"#)
+        provide { Scripted([twitch.testing.message("!stuck"), twitch.testing.message("!go")], 2) } {
+            conduct<RunCommand>() { update => try on_run_update(update, go) }?
+        }
+        assert twitch.testing.replies() == ["go", "unstuck"]
+        let topics = [request.json<twitch.helix.CreateEventsubSubscriptionRequest>()? for request in twitch.HelixStub.requests() if request.route == "POST /eventsub/subscriptions"]
+        assert [topic.type.clone() for topic in topics] == ["channel.chat.message", "stream.online"]
+        assert topics[0].condition.text == r#"{"broadcaster_user_id":"1","user_id":"999"}"# && topics[0].transport.session_id == .Some("abc")
+    }
+}
+
+@timeout(ms: 30000)
+test "a bot that Twitch lets see nothing stops and says why" {
+    provide { std.sys.Host, std.tasks.PoolTasks, twitch.Helix.Stub, SignedIn, twitch.Settings.Of(run_config()), twitch.Bot.Live, twitch.LogToStderr } {
+        twitch.HelixStub.reply("GET /users", 200, r#"{"data":[{"id":"1","login":"acme"}]}"#)
+        twitch.HelixStub.reply("POST /eventsub/subscriptions", 403, r#"{"error":"Forbidden","status":403,"message":"subscription missing proper authorization"}"#)
+        provide { Scripted([], 1) } {
+            assert (try conduct<twitch.NoCommands>() { _ => .Ok(()) }) is .Err(.Api(_))
+        }
+    }
+}
+
+/// Longer than the script takes, so that most of it waits when the bot stops.
+priv fn be_slow() needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(60)) }
+
+/// Answers the first subscriptions with an error that passes.
+priv layer Outage(count: u64): twitch.Helix needs { twitch.Helix } {
+    let failed: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    fn execute(request: twitch.helix.Request) -> twitch.helix.Response fails { twitch.Error } {
+        if request.route == "POST /eventsub/subscriptions" && failed.fetch_add(1, .AcqRel) < count { fail twitch.Error.Api(twitch.ApiError { status: 503 }) }
+        twitch.Helix.execute(request)?
+    }
+}
+
+@timeout(ms: 30000)
+test "an outage while the bot subscribes doesn't stop it, and what is queued when it stops is still handled" {
+    provide { std.sys.Host, std.tasks.PoolTasks, twitch.Helix.Stub, SignedIn, twitch.Settings.Of(twitch.Config { events: [], handlers: 1, ..run_config() }), twitch.Bot.Live, twitch.LogToStderr } {
+        twitch.HelixStub.reply("GET /users", 200, r#"{"data":[{"id":"1","login":"acme"}]}"#)
+        let script = [twitch.testing.message("hello $i") for i in 0..40u64]
+        let handled: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+        provide { Outage(2), Scripted(move script, 0) } {
+            conduct<twitch.NoCommands>() { update =>
+                if update is .Message(_) {
+                    be_slow()
+                    let _ = handled.fetch_add(1, .AcqRel)
+                }
+                .Ok(())
+            }?
+        }
+        assert handled.load(.Acquire) == 40
+    }
+}
+
+test "a bot without a client ID or a channel that exists can't start" {
+    provide { std.sys.Host, twitch.Helix.Stub, SignedIn, std.Log.Null } {
+        provide { twitch.Settings.Of(twitch.Config { client_id: "" }) } { assert (try prepare()) is .Err(.CannotRun { .. }) }
+        twitch.HelixStub.reply("GET /users", 200, r#"{"data":[]}"#)
+        provide { twitch.Settings.Of(run_config()) } { assert (try prepare()) is .Err(.CannotRun { .. }) }
+    }
+}
+
+test "somebody who hasn't signed in gets a link, and the bot what they agreed to" {
+    provide { std.sys.Host, twitch.Helix.Stub, twitch.Accounts.Stub, twitch.Settings.Of(twitch.Config { client_id: "acme" }) } {
+        twitch.HelixStub.reply("POST /device", 200, r#"{"device_code":"d","user_code":"ABC","verification_uri":"https://example.com/activate","expires_in":60,"interval":1}"#)
+        twitch.HelixStub.reply("POST /token", 200, r#"{"access_token":"a","refresh_token":"r"}"#)
+        twitch.HelixStub.reply("GET /validate", 200, r#"{"user_id":"7","login":"alice","scopes":["user:read:chat"]}"#)
+        let shown: Vec<str> = []
+        let user = twitch.sign_in([.UserReadChat], true) { code => shown.push(code.verification_uri.clone()) }?
+        assert shown == ["https://example.com/activate"] && user.login == "alice" && user.refresh_token.expose() == "r"
+        assert user.missing([.UserReadChat, .UserBot]) == [.UserBot]
+    }
+}
+
+test "a conduit is found, made larger or made" {
+    let config = twitch.Config { client_id: "acme", transport: .Conduit { shards: 3 } }
+    provide { twitch.Helix.Stub } {
+        twitch.HelixStub.reply("GET /eventsub/conduits", 200, r#"{"data":[]}"#)
+        twitch.HelixStub.reply("POST /eventsub/conduits", 200, r#"{"data":[{"id":"new","shard_count":3}]}"#)
+        assert find_conduit(config)? == "new"
+        twitch.HelixStub.reply("GET /eventsub/conduits", 200, r#"{"data":[{"id":"old","shard_count":1}]}"#)
+        assert find_conduit(config)? == "old"
+        assert [request.route.clone() for request in twitch.HelixStub.requests()] == ["GET /eventsub/conduits", "POST /eventsub/conduits", "GET /eventsub/conduits", "PATCH /eventsub/conduits"]
+        assert (try find_conduit(twitch.Config { transport: .Conduit { shards: 3, first: 3 }, ..config.clone() })).is_err()
+        // Two processes would each make their own.
+        assert (try find_conduit(twitch.Config { transport: .Conduit { shards: 3, first: 1 }, ..config })).is_err()
+    }
+}

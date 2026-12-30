@@ -1,0 +1,57 @@
+/// What happens around a bot's handler.
+namespace twitch.bot
+
+pub fn is_own(ctx: twitch.Context) -> bool needs { twitch.Accounts } {
+    if twitch.Accounts.bot() is .Some(bot) { ctx.message.chatter_user_id == bot.user_id } else { false }
+}
+
+/// The name behind the prefix in lowercase, and what follows it.
+pub fn command_in(text: str, prefix: str) -> Option<(str, str)> {
+    if !text.starts_with(prefix) { return .None }
+    let rest = text[prefix.len()..].clone()
+    let end = rest.find(" ") ?? rest.len()
+    if end == 0 { return .None }
+    .Some((std.text.lower(rest[..end].clone()), rest[end..].clone().trim()))
+}
+
+pub fn find_command(all: Vec<twitch.CommandDefinition>, name: str) -> Option<twitch.CommandDefinition> {
+    for one in all { if one.name == name || one.aliases.contains(name) { return .Some(one.clone()) } }
+    .None
+}
+
+/// Logs a failure that nobody in chat hears of.
+pub fn note(what: str, result: Result<(), twitch.Error>) needs { std.Log } {
+    if result is .Err(error) { if !(error is .Cancelled) { std.Log.error("the handler of $what failed: ${words(error)}") } }
+}
+
+pub fn answer(ctx: twitch.Context, name: str, result: Result<(), twitch.Error>) needs { twitch.Chat, std.Log } {
+    if result is .Err(.Refused { why }) { note("the command $name", try ctx.reply(why)) } else { note("the command $name", result) }
+}
+
+pub fn answer_misfit(ctx: twitch.Context, prefix: str, command: twitch.CommandDefinition, error: twitch.CommandError)
+    needs { twitch.Chat, std.Log } {
+    let hint = match error {
+        .WrongArgument { name, expected } => " ($name has to be $expected)",
+        _ => "",
+    }
+    note("the command ${command.name}", try ctx.reply("Usage: $prefix${command.usage}$hint"))
+}
+
+/// An error as a line of the log.
+pub fn words(error: twitch.Error) -> str {
+    match error {
+        .Api(e) => "Twitch answered ${e.route} with ${e.status}: ${e.message}",
+        .Unauthorized { whose } => "Twitch doesn't take the token of $whose any more, so they have to sign in again",
+        .RateLimited { route } => "Twitch keeps refusing $route, because there are too many requests",
+        .Dropped { code, message } => "Twitch doesn't show the message ($code): $message",
+        .Transport { detail } | .Decode { detail } | .Invalid { detail } | .CannotRun { detail } => detail.clone(),
+        .Refused { why } => why.clone(),
+        .Cancelled => "the bot stops",
+    }
+}
+
+/// Logs why the bot stops, because Blood shows only an error's type when `main` fails with it.
+pub fn logged(move error: twitch.Error) -> twitch.Error needs { std.Log } {
+    std.Log.error("the bot stops: ${words(error)}")
+    error
+}

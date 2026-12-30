@@ -1,0 +1,64 @@
+/// A bot for a channel where it's a moderator: it greets followers and raiders, starts polls, and removes links.
+namespace examples.moderator
+
+@derive(twitch.Commands)
+enum Command {
+    /// Lists the commands
+    Commands,
+    /// Points at another channel
+    @twitch.Commands(aliases: "so", role: .Moderator)
+    Shoutout { who: twitch.Login },
+    /// Keeps somebody from writing for a while
+    @twitch.Commands(role: .Moderator)
+    Timeout { who: twitch.Login, seconds: u64 = 600, reason: str = "" },
+    /// Says for how long the stream has been running
+    @twitch.Commands(cooldown: 15)
+    Uptime,
+}
+
+fn on_update(update: twitch.Update<Command>) needs { twitch.Chat, std.sys.Clock } fails { twitch.Error } {
+    match update {
+        .Command { ctx, command } => on_command(ctx, command)?,
+        .Message(ctx) => if ctx.role() == .Everyone && ctx.text.contains("http://") {
+            ctx.delete()?
+            ctx.reply("Please ask before you post a link.")?
+        },
+        .Event(.ChannelFollow(event)) => twitch.say(event.broadcaster_user_id, "Welcome, ${event.user_name}!")?,
+        .Event(.ChannelRaid(event)) => twitch.say(event.to_broadcaster_user_id, "${event.from_broadcaster_user_name} brings ${event.viewers} viewers!")?,
+        _ => {},
+    }
+}
+
+fn on_command(ctx: twitch.Context, command: Command) needs { twitch.Chat, std.sys.Clock } fails { twitch.Error } {
+    match command {
+        .Commands => ctx.reply(twitch.list_commands<Command>("!", ctx.role()))?,
+        .Shoutout { who } => {
+            let user = who.user()?
+            twitch.helix.send_shoutout(ctx.channel_id(), user.id, twitch.bot_id()?)?
+            ctx.say("Have a look at https://twitch.tv/${user.login}")?
+        },
+        .Timeout { who, seconds, reason } => {
+            let user = who.user()?
+            let _ = twitch.helix.ban_user(ctx.channel_id(), twitch.bot_id()?, user_id: user.id.clone(), duration: .Some(std.num.min(seconds, 1_209_600).to_i64()), reason: .Some(reason.clone()))?
+            ctx.reply("${user.display_name} can write again in $seconds seconds.")?
+        },
+        .Uptime => {
+            let streams = twitch.helix.get_streams(user_id: [ctx.channel_id().to_owned()])?.data
+            if streams.is_empty() { return ctx.reply("The stream is offline.")? }
+            let minutes = (std.sys.Clock.wall().ns - streams[0].started_at.unix_ns) / 60_000_000_000
+            ctx.reply("Live for ${minutes / 60} hours and ${minutes % 60} minutes.")?
+        },
+    }
+}
+
+pub fn main() needs { std.sys.Env } fails { twitch.Error } {
+    let config = twitch.Config {
+        events: [.ChannelFollow, .ChannelRaid],
+        more_scopes: [.ModeratorManageChatMessages, .ModeratorManageBannedUsers, .ModeratorManageShoutouts],
+        chat_limit: .Moderator,
+        ..twitch.Config.from_env()
+    }
+    provide { http.Client.Host, twitch.Settings.Of(move config), twitch.Live } {
+        twitch.run<Command>() { update => try on_update(update) }?
+    }
+}

@@ -1,0 +1,44 @@
+namespace twitch.irc
+
+/// Drops the first connection after a message, and answers what it heard over the second.
+priv fn serve(listener: std.os.Fd) -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    try {
+        let heard: Vec<str> = []
+        for i in 0..2u64 {
+            let socket = http.Socket.from_fd(std.sys.Net.accept(listener)?)?
+            defer socket.close_before(0)
+            let deadline = std.sys.Clock.now() + 10_000_000_000
+            for _ in 0..4 { heard.push(socket.read_line_str(4096, deadline)? ?? "gone") }
+            socket.write_all(std.bytes.of_str(":tmi.twitch.tv 001 x :Welcome\r\nPING :are you there\r\n@id=$i :alice!a@a PRIVMSG #acme :hi $i\r\n"), deadline)?
+            heard.push(socket.read_line_str(4096, deadline)? ?? "gone")
+        }
+        heard
+    } catch {
+        std.sys.IoError { path, kind } => ["the server: $path $kind"],
+        std.Malformed { .. } | std.io.TooLong { .. } => ["the server: a bad request"],
+        tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } => ["the server: TLS"],
+    }
+}
+
+@timeout(ms: 30000)
+test "chat is read, a ping answered, and a lost connection opened again" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, http.LiteralLookup, std.Log.Null, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let seen: Vec<str> = []
+        let heard = scope {
+            let server = fork { serve(listener) }
+            let read = try read_chat(["#Acme", "bob"], Options { host: "127.0.0.1", port }) { m =>
+                seen.push(m.text())
+                seen.len() < 2
+            }
+            assert read.is_ok()
+            server.join_ok()
+        }
+        assert seen == ["hi 0", "hi 1"]
+        assert heard.len() == 10 && heard[3] == "JOIN #acme,#bob" && heard[4] == "PONG :are you there" && heard[9] == heard[4]
+        // A name with a line break in it could send commands of its own.
+        assert (try read_chat(["a\r\nQUIT"]) { _ => true }) is .Err(.Invalid { .. })
+    }
+}

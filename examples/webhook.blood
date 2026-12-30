@@ -1,0 +1,27 @@
+/// A bot that Twitch reaches over HTTPS. It listens on port 8080 of this machine, so it needs a proxy or tunnel in front, whose
+/// address is in TWITCH_CALLBACK, such as "https://example.com/eventsub". TWITCH_WEBHOOK_SECRET is 10 to 100 characters you make up.
+namespace examples.webhook
+
+fn on_update(update: twitch.Update<twitch.NoCommands>) needs { std.sys.Stdio } {
+    match update {
+        .Event(.StreamOnline(event)) => std.sys.Stdio.eprintln("${event.broadcaster_user_name} is live"),
+        .Event(.StreamOffline(event)) => std.sys.Stdio.eprintln("${event.broadcaster_user_name} has stopped"),
+        _ => {},
+    }
+}
+
+pub fn main() needs { std.sys.Env } fails { twitch.Error } {
+    let secret = twitch.Secret.new(std.sys.Env.var("TWITCH_WEBHOOK_SECRET") ?? "")
+    let config = twitch.Config {
+        chat: false,
+        events: [.StreamOnline, .StreamOffline],
+        transport: .Webhook { callback: std.sys.Env.var("TWITCH_CALLBACK") ?? "", secret },
+        ..twitch.Config.from_env()
+    }
+    provide { http.Client.Host, twitch.Settings.Of(move config), twitch.Live, twitch.eventsub.Endpoint } {
+        twitch.serve<twitch.NoCommands>(8080) { update =>
+            on_update(update)
+            .Ok(())
+        }?
+    }
+}

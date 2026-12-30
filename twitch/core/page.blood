@@ -1,0 +1,33 @@
+namespace twitch
+
+/// One page of a long list.
+@derive(std.Json, std.Eq, std.Show)
+pub struct Page<T> {
+    @std.Json(default: true) pub data: Vec<T>,
+    @std.Json(default: true) pub pagination: Pagination,
+}
+
+/// The `after` of the next page, or `.None` on the last one.
+pub fn Page.next<T>(page: Page<T>) -> Option<str> { page.pagination.next() }
+
+/// Where the next page begins.
+@derive(std.Default, std.Eq, std.Show)
+pub struct Pagination { pub cursor: str = "" }
+
+pub fn Pagination.next(p: Pagination) -> Option<str> { if p.cursor.is_empty() { .None } else { .Some(p.cursor.clone()) } }
+
+@derive(std.Json, std.Default)
+priv struct Cursor { cursor: Option<str> }
+
+impl std.Json for Pagination {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) { std.Json.to_json(Cursor { cursor: x.next() }, mut out, mut at) }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let start = std.json.skip_ws(bytes, at)
+        // One endpoint, Get Extension Live Channels, sends the cursor by itself.
+        if start < bytes.len() && bytes[start] == '"' { return Pagination { cursor: std.Json.from_json_at(bytes, mut at, depth)? } }
+        let read: Option<Cursor> = std.Json.from_json_at(bytes, mut at, depth)?
+        match move read { .Some(page) => Pagination { cursor: page.cursor ?? "" }, .None => Pagination {} }
+    }
+    fn absent() -> Self fails { std.json.Bad } { Pagination {} }
+}

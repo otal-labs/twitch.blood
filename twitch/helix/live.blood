@@ -1,0 +1,334 @@
+namespace twitch.helix
+
+priv const USER_AGENT: str = "twitch.blood/0.1.0 (https://github.com/otal-labs/twitch.blood)"
+priv const API: str = "https://api.twitch.tv/helix"
+priv const ID: str = "https://id.twitch.tv/oauth2"
+
+/// How often a request that failed on the way is sent in all.
+priv const MAX_TRIES: u64 = 4
+/// How often one request may get a 429 for its bucket. The buckets avoid them, so more than a few mean that waiting doesn't help.
+priv const MAX_LIMITED: u64 = 4
+
+/// The buckets of all tokens. Only `Helix.Live` uses it.
+pub struct Line { buckets: Map<str, Bucket> = Map.new(), hurried: bool = false }
+
+/// The tokens the bot has. Only `Helix.Live` uses it.
+pub struct Keys { app: twitch.Secret = twitch.Secret.new(""), bot: str = "", users: Vec<twitch.UserToken> = [] }
+
+/// How the tokens are written down.
+@derive(std.Json)
+priv struct TokenFile { bot: str = "", @std.Json(default: true) users: Vec<twitch.UserToken> }
+
+pub fn new_line() -> std.sync.Mutex<Line> { std.sync.Mutex.new(Line {}) }
+pub fn drop_line(move line: std.sync.Mutex<Line>) { let _ = line.into_inner() }
+pub fn hurry_line(line: std.sync.Mutex<Line>, is_on: bool) { line.with { mut l => l.hurried = is_on } }
+pub fn drop_keys(move keys: std.sync.Mutex<Keys>) { let _ = keys.into_inner() }
+
+/// Held by whoever gets a new token, so that nobody else asks for one meanwhile. `Keys` stays free, because every chat message
+/// looks at it.
+pub fn new_turn() -> std.sync.Mutex<u64> { std.sync.Mutex.new(0u64) }
+pub fn drop_turn(move turn: std.sync.Mutex<u64>) { let _ = turn.into_inner() }
+
+/// Takes the tokens of the last run.
+pub fn open_keys() -> std.sync.Mutex<Keys> needs { twitch.Settings, std.sys.Fs } fails { twitch.Error } {
+    let path = twitch.Settings.read().token_file
+    let keys = Keys {}
+    if path.is_empty() { return std.sync.Mutex.new(keys) }
+    let read = try {
+        if !std.sys.Fs.exists(path)? { return std.sync.Mutex.new(keys) }
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail twitch.Error.CannotRun { detail: "it can't read $path: $kind" },
+        std.Malformed { .. } => fail twitch.Error.CannotRun { detail: "$path isn't text" },
+    }
+    // Starting over would overwrite tokens that somebody might still save.
+    let file: TokenFile = std.json.decode(read) catch { _ => fail twitch.Error.CannotRun { detail: "$path isn't a file with tokens. Fix it, or delete it to sign in again" } }
+    keys.bot = file.bot.clone()
+    keys.users = file.users.clone()
+    std.sync.Mutex.new(keys)
+}
+
+priv fn save_keys(keys: Keys) needs { twitch.Settings, std.sys.Fs } fails { twitch.Error } {
+    let path = twitch.Settings.read().token_file
+    if path.is_empty() { return }
+    let text = std.json.encode(TokenFile { bot: keys.bot.clone(), users: keys.users.clone() })
+    // It replaces the file in one go, and only its owner can read a new one.
+    std.sys.Fs.write(path, std.bytes.of_str(text)) catch { std.sys.IoError { kind, .. } => fail twitch.Error.CannotRun { detail: "it can't write $path: $kind" } }
+}
+
+pub fn bot_of(keys: std.sync.Mutex<Keys>) -> Option<twitch.UserToken> { keys.with { mut k => k.user(k.bot) } }
+pub fn users_of(keys: std.sync.Mutex<Keys>) -> Vec<twitch.UserToken> { keys.with { mut k => k.users.clone() } }
+
+priv fn Keys.user(keys: Keys, id: str) -> Option<twitch.UserToken> {
+    for one in keys.users { if one.user_id == id && !id.is_empty() { return .Some(one.clone()) } }
+    .None
+}
+
+priv fn Keys.put(mut keys: Keys, token: twitch.UserToken) {
+    keys.users.retain({ one => one.user_id != token.user_id })
+    keys.users.push(token.clone())
+}
+
+pub fn add_user(keys: std.sync.Mutex<Keys>, token: twitch.UserToken, is_bot: bool) needs { twitch.Settings, std.sys.Fs } fails { twitch.Error } {
+    if token.user_id.is_empty() { fail .Invalid { detail: "the token isn't a user's" } }
+    keys.with { mut k =>
+        k.put(token)
+        if is_bot { k.bot = token.user_id.clone() }
+        save_keys(k)?
+    }
+}
+
+// --- One request ---
+
+/// What came back, or why nothing did.
+priv struct Answer { status: u16 = 0, body: Vec<u8> = [], limit: u64 = 0, remaining: Option<u64> = .None, reset_at: u64 = 0, failure: str = "", is_unsent: bool = false, is_cancelled: bool = false }
+
+priv fn send_once(config: twitch.Config, request: Request, token: str) -> Answer needs { http.Client } fails { twitch.Error } {
+    let call = client_request(config, request, token)?
+    match (try http.Client.execute(call)) {
+        .Ok(response) => {
+            let headers: view http.ClientHeaders = response.headers
+            Answer {
+                status: response.status, body: response.body.clone(),
+                limit: number(headers.get("Ratelimit-Limit")) ?? 0,
+                remaining: number(headers.get("Ratelimit-Remaining")),
+                reset_at: number(headers.get("Ratelimit-Reset")) ?? 0,
+            }
+        },
+        .Err(error) => {
+            let kind = match error { .Request { kind, .. } => "$kind", .Response { kind, .. } => "$kind" }
+            let answer = Answer { failure: kind }
+            if error is .Request { kind, .. } {
+                answer.is_cancelled = kind is .Cancelled
+                answer.is_unsent = kind is .Connect | .Dns | .Timeout { phase: .Connect }
+            }
+            answer
+        },
+    }
+}
+
+priv fn number(text: Option<str>) -> Option<u64> { if text is .Some(digits) { try std.num.parse_u64(digits.trim()) } else { .None } }
+
+priv fn client_request(config: twitch.Config, request: Request, token: str) -> http.ClientRequest fails { twitch.Error } {
+    let base = match request.host { .Api => config.api_url ?? API, .Id => config.id_url ?? ID }
+    let call = http.ClientRequest.new(request.method, "$base${request.path}")
+    call.headers.set("User-Agent", USER_AGENT) ?? ()
+    let bearer = token.clone()
+    match request.body {
+        .None => {},
+        .Json(text) => call = call.with_json_body(text),
+        .Fields(fields) => if request.method == .Get { bearer = fields[0].1.clone() } else {
+            call = call.with_text_body(std.text.join(["${escaped(pair.0)}=${escaped(pair.1)}" for pair in fields], "&"))
+            call.headers.set("Content-Type", "application/x-www-form-urlencoded") ?? ()
+        },
+    }
+    if !bearer.is_empty() {
+        // A token with a line break in it, say. The error doesn't show it.
+        call.headers.set("Authorization", "Bearer $bearer") catch { _ => fail .Invalid { detail: "the token has characters that no token has" } }
+    }
+    if request.host == .Api { call.headers.set("Client-Id", config.client_id) catch { _ => fail .Invalid { detail: "the client ID has characters that no ID has" } } }
+    call
+}
+
+/// One of the requests about tokens, which have no rate limit.
+priv fn ask_id(config: twitch.Config, request: Request) -> Response needs { http.Client } fails { twitch.Error } {
+    let answer = send_once(config, request, "")?
+    if answer.is_cancelled { fail .Cancelled }
+    if answer.status == 0 { fail .Transport { detail: "${request.route}: ${answer.failure}" } }
+    if answer.status >= 300 { fail .Api(twitch.ApiError.from_body(answer.status, request.route, answer.body)) }
+    Response { status: answer.status, body: answer.body }
+}
+
+// --- Tokens ---
+
+/// The token for one request, and whose bucket it takes from.
+priv struct Bearer { token: str = "", bucket: str = "", kind: Token = .None, user_id: str = "" }
+
+priv fn bearer_for(keys: std.sync.Mutex<Keys>, turn: std.sync.Mutex<u64>, config: twitch.Config, request: Request) -> Bearer needs { http.Client, std.sys.Clock } fails { twitch.Error } {
+    if request.token == .None || request.host == .Id { return Bearer {} }
+    if request.token == .Extension {
+        let .Some(key) = config.extension else { fail .Invalid { detail: "${request.route} needs `Config.extension`" } }
+        let token = twitch.auth.sign_extension_token(key, request.user_id, std.sys.Clock.wall().ns / 1_000_000_000)?
+        return Bearer { token, bucket: "extension", kind: .Extension }
+    }
+    let user = keys.with { mut k => k.user(if request.user_id.is_empty() { k.bot } else { request.user_id }) }
+    let is_app = request.token == .App || request.token == .Either && request.user_id.is_empty() && (config.act_as_app || user.is_none())
+    if is_app {
+        let token = app_of(keys)
+        if token.is_empty() {
+            token = turn.with { mut _t =>
+                // Somebody else may have been first.
+                if app_of(keys).is_empty() {
+                    let fresh = fresh_app_token(config)?
+                    keys.with { mut k => k.app = fresh.clone() }
+                }
+                app_of(keys)
+            }
+        }
+        return Bearer { token: token.expose().to_owned(), bucket: "app", kind: .App }
+    }
+    let .Some(token) = user else { fail .Unauthorized { whose: if request.user_id.is_empty() { "the bot" } else { "user ${request.user_id}" } } }
+    Bearer { token: token.access_token.expose().to_owned(), bucket: "user ${token.user_id}", kind: .User, user_id: token.user_id.clone() }
+}
+
+priv fn app_of(keys: std.sync.Mutex<Keys>) -> twitch.Secret { keys.with { mut k => k.app.clone() } }
+
+priv fn fresh_app_token(config: twitch.Config) -> twitch.Secret needs { http.Client } fails { twitch.Error } {
+    if config.client_secret.is_empty() { fail .Invalid { detail: "this needs the application's own token, and so its client secret" } }
+    let tokens: twitch.auth.Tokens = ask_id(config, twitch.auth.app_request(config))?.json()?
+    tokens.access_token
+}
+
+/// Gets a new token in place of `old`. All others wait meanwhile, because a refresh token may work only once. False if the old
+/// one is still good, so that a 401 has another reason.
+priv fn renew(keys: std.sync.Mutex<Keys>, turn: std.sync.Mutex<u64>, config: twitch.Config, old: Bearer) -> bool needs { http.Client, twitch.Settings, std.sys.Fs } fails { twitch.Error } {
+    turn.with { mut _t =>
+        if old.kind == .App {
+            let app = app_of(keys)
+            // Somebody else may have been first.
+            if app.expose() != old.token { return true }
+            if is_good(config, app)? { return false }
+            let fresh = fresh_app_token(config)?
+            keys.with { mut k => k.app = fresh.clone() }
+            return true
+        }
+        let .Some(user) = keys.with({ mut k => k.user(old.user_id) }) else { fail .Unauthorized { whose: "user ${old.user_id}" } }
+        if user.access_token.expose() != old.token { return true }
+        if is_good(config, user.access_token)? { return false }
+        let fresh = refreshed(config, user)?
+        keys.with { mut k =>
+            k.put(fresh)
+            save_keys(k)?
+        }
+        true
+    }
+}
+
+priv fn refreshed(config: twitch.Config, user: twitch.UserToken) -> twitch.UserToken needs { http.Client } fails { twitch.Error } {
+    if user.refresh_token.is_empty() { fail .Unauthorized { whose: user.login.clone() } }
+    let answer = ask_id(config, twitch.auth.refresh_request(config, user.refresh_token)) catch {
+        // The user has taken the permission back, changed their password or stayed away for too long.
+        twitch.Error.Api(error) if error.status == 401 || error.status == 400 && std.text.lower(error.message).contains("refresh token") => fail twitch.Error.Unauthorized { whose: user.login.clone() },
+        // Such as a wrong client ID or secret. That says nothing about the user, whose tokens have to stay.
+        twitch.Error.Api(error) if error.status < 500 => fail twitch.Error.CannotRun { detail: "Twitch gives no new token for ${user.login}: ${error.message}. Check the client ID and secret" },
+        _ => ?,
+    }
+    let tokens: twitch.auth.Tokens = answer.json()?
+    let next = if tokens.refresh_token.is_empty() { user.refresh_token.clone() } else { tokens.refresh_token.clone() }
+    twitch.UserToken { access_token: tokens.access_token.clone(), refresh_token: next, ..user.clone() }
+}
+
+priv fn is_good(config: twitch.Config, token: twitch.Secret) -> bool needs { http.Client } fails { twitch.Error } {
+    let _ = ask_id(config, twitch.auth.validation_request(token)) catch {
+        twitch.Error.Api(error) if error.status == 401 => return false,
+        _ => ?,
+    }
+    true
+}
+
+/// Looks at every token, gets new ones for those that have expired, and forgets the users who have taken theirs back.
+pub fn check_users(keys: std.sync.Mutex<Keys>, turn: std.sync.Mutex<u64>) -> Vec<twitch.UserToken> needs { http.Client, twitch.Settings, std.sys.Fs } fails { twitch.Error } {
+    let config = twitch.Settings.read()
+    let gone: Vec<twitch.UserToken> = []
+    for user in users_of(keys) {
+        let bearer = Bearer { token: user.access_token.expose().to_owned(), kind: .User, user_id: user.user_id.clone() }
+        let _ = renew(keys, turn, config, bearer) catch {
+            twitch.Error.Unauthorized { .. } => {
+                gone.push(user.clone())
+                true
+            },
+            _ => ?,
+        }
+    }
+    if !gone.is_empty() {
+        keys.with { mut k =>
+            k.users.retain({ one => !gone.any({ other => other.user_id == one.user_id }) })
+            save_keys(k)?
+        }
+    }
+    gone
+}
+
+// --- Limits and tries ---
+
+priv fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+
+/// Sleeps for `ms`, in short naps, so that a bot that stops doesn't wait for it.
+priv fn nap(line: std.sync.Mutex<Line>, ms: u64) needs { std.sys.Clock } fails { twitch.Error } {
+    let until = now_ms().saturating_add(ms)
+    loop {
+        if std.tasks.scope_cancelled() || line.with({ mut l => l.hurried }) { fail .Cancelled }
+        let now = now_ms()
+        if now >= until { return }
+        std.sys.Clock.sleep(std.time.millis(std.num.min(until - now, 100).to_i64()))
+    }
+}
+
+/// Chat messages have a bucket of their own.
+priv fn bucket_of(bearer: Bearer, request: Request) -> str { if request.route == "POST /chat/messages" { "${bearer.bucket} chat" } else { bearer.bucket.clone() } }
+
+/// Sends a request, as often as it takes, once the limits allow it.
+pub fn send(line: std.sync.Mutex<Line>, keys: std.sync.Mutex<Keys>, turn: std.sync.Mutex<u64>, request: Request) -> Response
+    needs { http.Client, twitch.Settings, std.sys.Clock, std.sys.Fs } fails { twitch.Error } {
+    let config = twitch.Settings.read()
+    let tries: u64 = 1
+    let limited: u64 = 0
+    let is_renewed = false
+    loop {
+        let bearer = bearer_for(keys, turn, config, request)?
+        let bucket = bucket_of(bearer, request)
+        if !bearer.bucket.is_empty() {
+            loop {
+                let now = now_ms()
+                let wait = line.with { mut l =>
+                    let b = l.buckets.get(bucket) ?? Bucket {}
+                    let wait = b.take(now)
+                    l.buckets.insert(bucket.clone(), b)
+                    wait
+                }
+                if wait == 0 { break }
+                nap(line, wait)?
+            }
+        }
+        let answer = send_once(config, request, bearer.token)?
+        if answer.is_cancelled { fail .Cancelled }
+        if answer.limit > 0 {
+            let now = now_ms()
+            line.with { mut l =>
+                let b = l.buckets.get(bucket) ?? Bucket {}
+                b.learn(answer.limit, answer.remaining ?? 0, now)
+                l.buckets.insert(bucket.clone(), b)
+            }
+        }
+        if answer.status >= 200 && answer.status < 300 { return Response { status: answer.status, body: answer.body } }
+        let error = twitch.ApiError.from_body(answer.status, request.route, answer.body)
+        // With points left, a 429 is about something else, such as a second raid. Only its words say what, and waiting for the
+        // bucket wouldn't help.
+        if answer.status == 429 && (answer.remaining ?? 0) == 0 {
+            limited += 1
+            if limited >= MAX_LIMITED { fail .RateLimited { route: request.route.clone() } }
+            let (now, wall) = (now_ms(), std.num.max(std.sys.Clock.wall().ns / 1_000_000, 0).to_u64())
+            let wait = answer.reset_at.saturating_mul(1000).saturating_sub(wall)
+            line.with { mut l =>
+                let b = l.buckets.get(bucket) ?? Bucket {}
+                b.block(if wait == 0 { 1000 } else { wait }, now)
+                l.buckets.insert(bucket.clone(), b)
+            }
+            continue
+        }
+        // A 401 is also the answer to a missing scope or the wrong user, where a new token changes nothing.
+        if answer.status == 401 && !is_renewed && (bearer.kind == .User || bearer.kind == .App) {
+            is_renewed = true
+            if renew(keys, turn, config, bearer)? { continue }
+        }
+        let is_lost = answer.status == 0 || answer.status >= 500
+        // One that Twitch never saw can go again whatever it does.
+        let again = is_lost && tries < MAX_TRIES && (answer.is_unsent || request.method.is_idempotent())
+        if !again {
+            if answer.status == 0 { fail .Transport { detail: "${request.route}: ${answer.failure}" } }
+            fail .Api(error)
+        }
+        nap(line, 125 << tries)?
+        tries += 1
+    }
+}

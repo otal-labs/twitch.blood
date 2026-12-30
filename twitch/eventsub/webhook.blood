@@ -1,0 +1,67 @@
+namespace twitch.eventsub
+
+/// How old a message may be. Without a limit, whoever has recorded one could send it again.
+priv const MAX_AGE_NS: i64 = 600_000_000_000
+priv const EVENTS: u32 = 1
+
+/// Takes `POST /eventsub` from Twitch, checks that it's from Twitch, and leaves the event to the handlers of `twitch.serve`. The
+/// secret is the one of `Transport.Webhook`.
+pub layer Endpoint: http.App needs { Inbox, twitch.Settings, std.sys.Clock, std.Log } fails { twitch.Error } {
+    let secret: twitch.Secret = webhook_secret()?
+    let seen: std.sync.Mutex<Seen> = std.sync.Mutex.new(Seen {})
+    defer drop_seen(move seen)
+    let warned_at: std.sync.Atomic<i64> = std.sync.Atomic.new(0i64)
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { b.add(.Post, "/eventsub", EVENTS)? }
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(response) { return response }
+        let id = req.header("Twitch-Eventsub-Message-Id") ?? ""
+        let sent_at = req.header("Twitch-Eventsub-Message-Timestamp") ?? ""
+        let signature = req.header("Twitch-Eventsub-Message-Signature") ?? ""
+        let now = std.sys.Clock.wall().ns
+        if !is_from_twitch(secret, id, sent_at, signature, req.body_bytes(), now) {
+            // Once a minute, because anybody can send these.
+            if !signature.is_empty() && now.saturating_sub(warned_at.load(.Acquire)) > 60_000_000_000 {
+                warned_at.store(now, .Release)
+                std.Log.warn("a webhook message had a wrong signature. If the secret has changed, `twitch.eventsub.unsubscribe_all` removes the subscriptions with the old one")
+            }
+            return http.Response.status(403)
+        }
+        let kind = req.header("Twitch-Eventsub-Message-Type") ?? ""
+        let payload: Payload = twitch.decode_json(req.body_bytes()) catch { std.json.Bad { .. } => return http.Response.status(400) }
+        if kind == "webhook_callback_verification" { return http.Response.text(200, payload.challenge) }
+        // Twitch sends a message again if it isn't sure that it got here.
+        if !seen.with({ mut s => s.is_new(id) }) { return http.Response.no_content() }
+        let news: Option<News> = if kind == "notification" { event_of(payload) } else if kind == "revocation" && payload.subscription is .Some(ended) { Option<News>.Some(.Revoked(ended.clone())) } else { .None }
+        if news is .Some(one) {
+            if !Inbox.push(one) {
+                // Twitch sends it again later.
+                seen.with { mut s => s.forget(id) }
+                return http.Response.status(503)
+            }
+        }
+        http.Response.no_content()
+    }
+}
+
+priv fn drop_seen(move seen: std.sync.Mutex<Seen>) { let _ = seen.into_inner() }
+
+priv fn webhook_secret() -> twitch.Secret needs { twitch.Settings } fails { twitch.Error } {
+    let .Webhook { secret, .. } = twitch.Settings.read().transport else { fail .CannotRun { detail: "`twitch.serve` needs the transport `.Webhook`" } }
+    let length = secret.expose().len()
+    if length < 10 || length > 100 { fail .CannotRun { detail: "the webhook's secret has to be 10 to 100 characters long" } }
+    secret.clone()
+}
+
+/// Whether Twitch signed this message, and not long ago.
+pub fn is_from_twitch(secret: twitch.Secret, id: str, sent_at: str, signature: str, body: [u8], now_ns: i64) -> bool {
+    let .Ok(at) = (try std.time.parse_rfc3339(sent_at)) else { return false }
+    if now_ns.saturating_sub(at.ns) > MAX_AGE_NS || at.ns.saturating_sub(now_ns) > MAX_AGE_NS { return false }
+    let tag = [0u8; 32]
+    if signature.len() != 71 || !signature.starts_with("sha256=") || (std.enc.hex_decode(signature[7..], mut tag) ?? 0) != 32 { return false }
+    let signed = std.bytes.Bytes.with_capacity(id.len() + sent_at.len() + body.len())
+    signed.push_str(id)
+    signed.push_str(sent_at)
+    signed.push_bytes(body)
+    std.crypto.hmac_sha256_verify(std.bytes.of_str(secret.expose()), signed, tag)
+}
